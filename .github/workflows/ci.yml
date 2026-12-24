@@ -1,27 +1,61 @@
-# CI: builds and runs the correctness suite on both supported platforms —
-# natively on glibc x86_64 runners (g++) and on macOS runners (Apple clang) —
-# under ASan/UBSan and TSan. Same four legs the local `make` harness runs
-# (test-mac / tsan-mac / test-linux / tsan-linux), minus the container.
+# The correctness suite on Linux and macOS (plain, ASan/UBSan, TSan), plus the
+# language bindings, the installed package, fuzz smoke, and the experimental
+# CUDA and Windows pieces. release.yml calls this workflow as its gate.
 #
-# Performance-MEASUREMENT tests are excluded here (-E filter below): they
-# assert latency percentiles / CPU ratios that are only meaningful on
-# controlled hardware, and shared CI runners produce arbitrary numbers.
-# Those gates were verified on the project's two-platform harness; CI guards
-# correctness, lifecycle, crash recovery, the lock-free protocol, and the
-# cross-language FFI.
+# PERF_TESTS are excluded: they assert latency percentiles and CPU ratios, which
+# mean nothing on a shared runner. Run them on quiet hardware instead.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels that PR's previous run. Every other run gets a group
+# of its own, so main and release runs are never cancelled or queued.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PERF_TESTS: "bench_g71|park_latency|wake_under_load|nocopy_cpu|trickle"
 
 jobs:
+  # Unsanitized, optimized, and any warning is an error. Optimization matters
+  # here: gcc only reports several of its warnings with the optimizer on.
+  linux:
+    name: linux (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cc: gcc, cxx: g++, packages: g++ }
+          - { cc: clang, cxx: clang++, packages: clang }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.packages }} cmake python3-cffi rustc
+      - name: Configure + build (warnings are errors)
+        run: |
+          cmake -B build/ci -DCMAKE_BUILD_TYPE=Release -DSHUTTLE_WERROR=ON
+          cmake --build build/ci -j
+      - name: Test
+        run: ctest --test-dir build/ci --output-on-failure -E "$PERF_TESTS"
+
   linux-asan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -37,6 +71,7 @@ jobs:
 
   linux-tsan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -44,9 +79,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++ cmake python3-cffi rustc
       - name: Lower ASLR entropy for gcc TSan
-        # gcc-13 TSan is incompatible with mmap_rnd_bits=32 (the runner
-        # default): "unexpected memory mapping" at startup. Documented
-        # workaround, same one the local harness applies via setarch -R.
+        # gcc-13 TSan dies at startup ("unexpected memory mapping") with the
+        # runner's default mmap_rnd_bits=32.
         run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Configure + build (TSan)
         run: |
@@ -55,40 +89,23 @@ jobs:
       - name: Test
         run: ctest --test-dir build/ci-tsan --output-on-failure -E "$PERF_TESTS"
 
-  # macOS legs: the second platform of the two-platform harness, run natively
-  # (Apple clang; no container involved — Docker is not available on GitHub's
-  # macOS runners, and these jobs do not need it).
+  # The macOS park path needs os_sync_wait_on_address, so macOS 14.4 or later. If
+  # these jobs fail to COMPILE on <os/os_sync_wait_on_address.h>, suspect a
+  # runner-image downgrade and pin a `macos-15`-style label.
   #
-  # Runner-image requirement: the macOS park path uses os_sync_wait_on_address,
-  # which is macOS 14.4+ only. `macos-latest` is currently a macOS 14/15 image,
-  # so it satisfies that. If these jobs ever fail to COMPILE with a missing
-  # <os/os_sync_wait_on_address.h> or an unavailable-API error, suspect a
-  # runner-image downgrade below 14.4 and pin an explicit `macos-15`-style
-  # label rather than working around it in the source.
-  #
-  # Flake triage: shared macOS runners are noisier than the Linux ones, and the
-  # timing-sensitive correctness tests are the first suspects — of the ones the
-  # PERF_TESTS filter still leaves running, the park/wake pair
-  # (shuttle_park_idle_test, shuttle_park_hotpath_test) asserts on idle CPU and
-  # on the peer actually parking, so it is the most sensitive to a noisy
-  # neighbour. Deliberately NOT excluded: these legs filter out exactly the
-  # perf-MEASUREMENT set above, on mac the same as on Linux.
+  # Flake triage: shared macOS runners are noisy, and shuttle_park_idle_test and
+  # shuttle_park_hotpath_test (idle CPU, peer actually parking) are the first
+  # suspects. They are deliberately not excluded.
   macos-asan:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        # The image already ships Apple clang, cmake, python3 and rustc; only
-        # cffi (needed by the C ABI Python FFI tests) is missing.
-        #
-        # `python3 -m pip` rather than `pip3`: the tests spawn plain `python3`
-        # from PATH, and -m pip guarantees the package lands in *that*
-        # interpreter. `--break-system-packages` because the image's python3 is
-        # Homebrew's, which is PEP 668 externally-managed and refuses a bare
-        # install; its pip is new enough (>= 23.0) for the flag. Kept as one
-        # unconditional command with no `|| pip3 install --user cffi` fallback
-        # so a future image change fails loudly here instead of silently
-        # installing into an interpreter the tests never see.
+        # The image ships everything else. `python3 -m pip` because the tests
+        # spawn plain `python3` and cffi must land in that interpreter;
+        # --break-system-packages because it is Homebrew's, which PEP 668 marks
+        # externally managed.
         run: python3 -m pip install --break-system-packages cffi
       - name: Configure + build (ASan/UBSan)
         run: |
@@ -99,13 +116,12 @@ jobs:
 
   macos-tsan:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
         # See the macos-asan job for why this exact pip invocation.
         run: python3 -m pip install --break-system-packages cffi
-      # No ASLR-entropy workaround here: that one is specific to gcc TSan on
-      # Ubuntu 24.04. Apple clang's TSan runs as-is, same as `make tsan-mac`.
       - name: Configure + build (TSan)
         run: |
           cmake -B build/ci-tsan -DSHUTTLE_SAN=tsan
@@ -113,79 +129,81 @@ jobs:
       - name: Test
         run: ctest --test-dir build/ci-tsan --output-on-failure -E "$PERF_TESTS"
 
-  # Distributable Rust crate. The ESSENTIAL PURPOSE of this job is the three
-  # `compile_fail` doctests in bindings/rust/shuttle/src/lib.rs — E0597
-  # (use-after-release), E0499 (second borrow outstanding), E0502 (peek through
-  # a live borrow). They are the entire reason that crate hand-writes a wrapper
-  # instead of re-exporting `shuttle-sys`, and rustdoc only runs them under
-  # `cargo test`. No other job in this file invokes cargo, so until this one
-  # existed nothing enforced them: the enforced E0597 proof elsewhere in the
-  # repo (tests/ffi/rust + shuttle_cabi_rust_test, run by the sanitizer legs
-  # above) covers the REFERENCE wrapper under tests/ffi/, which is a different
-  # body of code.
+  # Installs shuttle, then builds and runs outside projects against it through
+  # find_package, pkg-config and add_subdirectory. The script runs locally too.
+  install-consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ cmake pkg-config
+      - name: Install and consume
+        run: sh cmake/consumer_test/run.sh build/ci-consumer
+
+  python-bindings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      SHUTTLE_C_LIB: ${{ github.workspace }}/build/ci-python/libshuttle_c.so
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ cmake python3-venv
+      - name: Build libshuttle_c
+        run: |
+          cmake -B build/ci-python -DSHUTTLE_BUILD_TESTS=OFF
+          cmake --build build/ci-python -j --target shuttle_c
+      - name: Install the package
+        run: |
+          python3 -m venv build/venv
+          build/venv/bin/pip install "./bindings/python[test]"
+      # The test module skips itself when it cannot load the library, which would
+      # leave this job green having tested nothing. So load it explicitly first.
+      - name: Load the library
+        run: build/venv/bin/python -c 'import shuttle_ipc; shuttle_ipc.load_library()'
+      - name: pytest
+        run: build/venv/bin/python -m pytest bindings/python/tests -q -rs
+
+  # The point of this job is the `compile_fail` doctests in
+  # bindings/rust/shuttle/src/lib.rs, which prove the borrow-safety guarantees
+  # (use-after-release, a second outstanding borrow, peek through a live borrow).
+  # rustdoc runs them only under `cargo test`, and nothing else here runs cargo:
+  # the shuttle_cabi_rust_test gate covers the separate wrapper in tests/ffi/.
+  # Stable rustdoc checks that a snippet fails to compile, not with which code.
   #
-  # What a `compile_fail` doctest does and does not pin: it fails the run if the
-  # snippet ever starts COMPILING, and that is the guarantee being enforced. The
-  # `,E0597`-style suffix is NOT checked by stable rustdoc — mutating one to an
-  # unrelated code still passes — so the codes are documentation and the compile
-  # failure is the gate.
-  #
-  # Scope is the full `cargo test`, not `--doc`: the crate's 39 integration
-  # tests need no special environment. Both ends of the channel live in one
-  # process (the ABI does not care that they share an address space), so there
-  # is no second-process or live-peer requirement, and the file-backed cases use
-  # `std::env::temp_dir()` rather than a mount this runner would have to
-  # provide. No sanitizer leg: the ASan/TSan jobs above cover libshuttle_c
-  # itself, and this job is about the Rust surface over it.
-  #
-  # `cargo` from apt rather than a toolchain action, matching how every other
-  # job here gets its compiler: the workspace declares ZERO external
-  # dependencies, so nothing is fetched from a registry and any cargo at or past
-  # the crates' `rust-version = "1.64"` will do — the sources use no syntax or
-  # std API newer than that. The `cargo` package Depends on `rustc`, so
-  # --no-install-recommends still pulls both; `rustc` is named anyway for
-  # legibility. The runner image also ships a rustup toolchain that may win on
-  # PATH; either one satisfies the crates, which is exactly why this installs a
-  # floor instead of pinning a version.
+  # The crates have no external dependencies, so any cargo from their
+  # rust-version (1.64) up will do; nothing is fetched.
   rust-bindings:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++ cmake cargo rustc
-      # Library only: cargo needs libshuttle_c.so to link against and nothing
-      # else out of this tree, and SHUTTLE_BUILD_TESTS=OFF keeps the C++ test
-      # suite (already covered by the legs above) out of the configure.
       - name: Build libshuttle_c
         run: |
           cmake -B build/ci-rust -DSHUTTLE_BUILD_TESTS=OFF
           cmake --build build/ci-rust -j --target shuttle_c
-      # SHUTTLE_LIB_DIR is the same invocation bindings/rust/README.md documents:
-      # shuttle-sys's build script turns it into a link-search path, and both
-      # build scripts turn it into an rpath so the test binaries find the .so at
-      # run time without LD_LIBRARY_PATH.
       - name: cargo test (integration tests + the compile_fail doctests)
         run: SHUTTLE_LIB_DIR=$PWD/build/ci-rust cargo test --manifest-path bindings/rust/Cargo.toml
 
-  # Fuzz smoke: a MINUTE of libFuzzer per harness, not a campaign. The point is
-  # to keep the two harnesses building and running against every change — a
-  # harness that silently stops compiling is worse than no harness — and to
-  # catch the regressions that are cheap to find, which in practice means the
-  # ones a minute of coverage-guided mutation reaches from an empty corpus. No
-  # corpus is checked in and none is cached, so each run starts cold and
-  # explores a different path; treat a failure here as real, not as flake.
-  # Serious fuzzing runs out of band, for hours, with a persistent corpus.
+  # One minute of libFuzzer per harness, not a campaign: it keeps the harnesses
+  # building and catches what is cheap to find. No corpus is kept, so every run
+  # explores a different path; treat a failure as real, not as flake.
   #
-  # Linux-only and clang-only: libFuzzer ships with clang's compiler-rt and gcc
-  # has no equivalent, which is why -DSHUTTLE_FUZZ=ON hard-errors under g++.
-  # libclang-rt-18-dev is what actually provides libclang_rt.fuzzer-x86_64.a;
-  # it is pinned to 18 because that is what the `clang` metapackage resolves to
-  # on ubuntu-24.04. If a future image moves clang off 18, this job fails at
-  # LINK time with a missing libclang_rt.fuzzer — bump both together.
+  # libclang-rt-18-dev provides libclang_rt.fuzzer and is pinned to what the
+  # `clang` metapackage means on ubuntu-24.04. A LINK failure on a missing
+  # libclang_rt.fuzzer means the two went out of step: bump both together.
   fuzz-smoke:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -211,8 +229,8 @@ jobs:
           ./build/ci-fuzz/shuttle_header_fuzz -max_total_time=60 \
             -rss_limit_mb=2048 -print_final_stats=1 \
             -artifact_prefix=./fuzz-artifacts/header-
-      # A crash whose reproducer stays on the dead runner is a crash nobody can
-      # act on: libFuzzer writes the exact input that failed, so keep it.
+      # libFuzzer writes the exact input that failed; without it a crash here
+      # cannot be reproduced.
       - name: Upload crash reproducers
         if: failure()
         uses: actions/upload-artifact@v4
@@ -221,111 +239,39 @@ jobs:
           path: fuzz-artifacts/
           if-no-files-found: ignore
 
-  # Experimental CUDA IPC module (WP9). This job proves TWO things and, just as
-  # importantly, does NOT prove a third.
-  #
-  #   PROVEN here:
-  #     1. The host DESCRIPTOR CODEC works. It is pure host code with no CUDA
-  #        dependency, so it builds and RUNS on this plain runner — the same
-  #        shuttle_cuda_desc_test the linux-asan/tsan jobs already run, invoked
-  #        explicitly here so the guarantee lives in one legible place.
-  #     2. The DEVICE GLUE is WELL-FORMED. src/shuttle_cuda.cpp is compiled with
-  #        -DSHUTTLE_WITH_CUDA against a MINIMAL stub cuda_runtime.h written
-  #        below (NOT vendored into the repo), so its calls to cudaIpc* type-
-  #        check and its C++ parses. Compile only — there is nothing to link or
-  #        run against a stub.
-  #
-  #   NOT PROVEN here (no GPU, no CUDA toolkit on any GitHub runner):
-  #     - that cross-process device memory actually becomes visible,
-  #     - that the event handle synchronizes streams correctly,
-  #     - the handle-cache refcount behavior against real cudaIpcOpenMemHandle,
-  #     - performance, multi-GPU / MIG, or the borrow-vs-kernel lifetime race.
-  #     - the CMake -DSHUTTLE_CUDA=ON path (find_package(CUDAToolkit) +
-  #       CUDA::cudart) is likewise NOT exercised: we bypass it and drive g++
-  #       directly against the stub, because a stub has no CMake package.
-  #
-  # Why the stub and not apt's nvidia-cuda-toolkit: the apt package is ~GB, slow,
-  # and its CMake CUDAToolkit discovery is flaky on hosted runners — and even
-  # with it installed there is still no GPU, so it would prove nothing the stub
-  # does not. The stub is deterministic, seconds-fast, and makes the guarantee
-  # ("the glue is well-formed") exactly match what a GPU-less runner can honestly
-  # assert. See docs/CUDA_DESIGN.md for the full proven-vs-unproven ledger.
+  # Experimental CUDA IPC module: the host descriptor codec, and the device glue
+  # compiled and run against the fake cuda_runtime.h in tests/fake_cuda. Says
+  # NOTHING about GPU behavior: hosted runners have no GPU, so installing the real
+  # multi-gigabyte toolkit would prove no more. The CMake -DSHUTTLE_CUDA=ON path
+  # is not exercised either. Full ledger: docs/CUDA_DESIGN.md.
   cuda-glue-compile:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++ cmake
-      - name: Host codec test (pure host code, actually RUNS)
+      - name: Build (warnings are errors)
         run: |
-          cmake -B build/ci-cuda -DSHUTTLE_CUDA=OFF
-          cmake --build build/ci-cuda -j --target shuttle_cuda_desc_test
-          ctest --test-dir build/ci-cuda -R shuttle_cuda_desc_test \
-            --output-on-failure
-      - name: Write a minimal cuda_runtime.h stub (NOT committed to the repo)
-        run: |
-          mkdir -p stub
-          cat > stub/cuda_runtime.h <<'EOF'
-          /* MINIMAL stub — declarations only, just enough to compile the glue.
-           * NOT a real CUDA header; proves well-formedness, nothing about GPU
-           * behavior. */
-          #ifndef CUDA_RUNTIME_H_STUB
-          #define CUDA_RUNTIME_H_STUB
-          #include <stddef.h>
-          typedef enum cudaError { cudaSuccess = 0, cudaErrorAlreadyMapped = 207 } cudaError_t;
-          typedef struct CUevent_st* cudaEvent_t;
-          typedef struct cudaIpcMemHandle_st { char reserved[64]; } cudaIpcMemHandle_t;
-          typedef struct cudaIpcEventHandle_st { char reserved[64]; } cudaIpcEventHandle_t;
-          #define cudaIpcMemLazyEnablePeerAccess 0x01
-          #ifdef __cplusplus
-          extern "C" {
-          #endif
-          cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr);
-          cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags);
-          cudaError_t cudaIpcCloseMemHandle(void* devPtr);
-          cudaError_t cudaIpcGetEventHandle(cudaIpcEventHandle_t* handle, cudaEvent_t event);
-          #ifdef __cplusplus
-          }
-          #endif
-          #endif
-          EOF
-      - name: Compile-only glue against the stub (-DSHUTTLE_WITH_CUDA)
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -g -DSHUTTLE_WITH_CUDA \
-            -Iinclude -Istub \
-            -c src/shuttle_cuda.cpp -o /tmp/shuttle_cuda_glue.o
-          echo "glue compiled well-formed against the stub (no GPU behavior proven)"
+          cmake -B build/ci-cuda -DSHUTTLE_WERROR=ON
+          cmake --build build/ci-cuda -j \
+            --target shuttle_cuda_desc_test shuttle_cuda_glue_test
+      - name: Test
+        run: ctest --test-dir build/ci-cuda -R shuttle_cuda_ --output-on-failure --no-tests=error
 
-  # Experimental Windows backend (WP8). This job proves the Win32 platform seam
-  # COMPILES under MSVC and that its named-section + WaitOnAddress park/wake path
-  # actually moves bytes — in one process across threads, and across two
-  # processes. It does NOT prove parity, and is not meant to:
+  # Experimental Windows backend: a compile + smoke gate, not parity. The whole
+  # platform seam builds under MSVC, the BipBuffer logic tests pass, and
+  # windows_smoke moves bytes through the named-section + WaitOnAddress path
+  # across threads and across two processes. NOT covered, because it is
+  # POSIX-only: crash recovery, the multi-process suite, the Python/Rust gates,
+  # performance (docs/ROADMAP.md).
   #
-  #   PROVEN here:
-  #     - shuttle_c, shuttle_core and the whole platform seam build with MSVC
-  #       (the bipbuffer tests and the smoke link shuttle_core, forcing
-  #       src/shuttle.cpp + include/shuttle/platform.hpp through the compiler).
-  #     - the pure-logic BipBuffer property/edge/oversize tests pass (portable).
-  #     - windows_smoke: a CreateFileMappingW named section carries byte-exact
-  #       messages producer->consumer over the copy AND zero-copy borrow paths
-  #       (threads), and across a CreateProcess parent/child pair — exercising
-  #       WaitOnAddress/WakeByAddressAll cross-process wakeups.
-  #     - the host CUDA descriptor codec (pure host code) also builds and runs.
-  #
-  #   NOT PROVEN here (POSIX-only, by design — see docs/ROADMAP.md):
-  #     - crash recovery / robust-mutex (EOWNERDEAD) semantics: Windows has no
-  #       robust mutex; heartbeat liveness is the crash story (as on macOS), and
-  #       the SIGKILL / posix_spawn multi-process gate suite is not ported.
-  #     - the cross-language FFI (Python/Rust) gate tests.
-  #     - performance: no latency/CPU gates run here.
-  #
-  # No sanitizer leg: -DSHUTTLE_SAN is never passed, so shuttle_san stays the
-  # empty INTERFACE target and MSVC gets no GNU sanitizer flags. The Visual
-  # Studio generator is multi-config, hence the explicit --config / -C Release.
+  # The Visual Studio generator is multi-config, hence --config / -C Release.
   windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Configure (MSVC)

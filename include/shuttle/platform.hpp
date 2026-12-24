@@ -14,10 +14,9 @@
 #elif defined(_WIN32)
 // EXPERIMENTAL third backend (WP8): named file mappings + WaitOnAddress.
 // Compile- and smoke-tested in a windows-latest CI job ONLY; NOT at parity
-// with the POSIX platforms — there is no robust-mutex crash recovery and no
-// multi-process gate suite. Heartbeat liveness is the crash story, exactly
-// as on macOS (WaitOnAddress, like os_sync_wait_on_address, holds nothing a
-// dying process could orphan). Every Win32 divergence lives in THIS file.
+// with the POSIX platforms — there is no multi-process gate suite. Heartbeat
+// liveness is the crash story, exactly as elsewhere (WaitOnAddress, like futex
+// and os_sync_wait_on_address, holds nothing a dying process could orphan). Every Win32 divergence lives in THIS file.
 #define SHUTTLE_PLATFORM_WINDOWS 1
 #define SHUTTLE_PLATFORM_NAME "windows"
 #else
@@ -45,6 +44,11 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -141,11 +145,10 @@ inline bool shm_name_ok(const char* name) noexcept {
 // named "shuttle_<name>" on a hugetlbfs mount, because that is the only way to
 // get guaranteed reserved huge pages for a *named, cross-process* mapping.
 // Openers do not know which one a channel used, so seg_open/seg_unlink probe:
-// shm first, then every hugetlbfs mount. If the same channel name somehow
-// exists in BOTH namespaces (two creators, different backings), shm wins on
-// open and on unlink — the hugetlb file is then only reachable by unlinking
-// twice. Nothing in the library creates that situation; it needs two creators
-// racing on one name, which is already a contract breach (create is O_EXCL).
+// shm first, then every hugetlbfs mount. If the same channel name exists in
+// BOTH namespaces (two creates with different backings: O_EXCL only excludes
+// within one), shm wins on open and on unlink — the hugetlb file is then only
+// reachable by unlinking twice.
 //
 // A THIRD NAMESPACE (kFile, v1.4) is deliberately NOT part of that probe: its
 // identifier is an absolute PATH the caller chose, not a name this library
@@ -406,6 +409,27 @@ inline int seg_unlink(const char* name) noexcept {
 #endif  // SHUTTLE_PLATFORM_WINDOWS
 }
 
+#if !defined(SHUTTLE_PLATFORM_WINDOWS)
+namespace detail {
+// Can the filesystem behind `fd` hold `len` bytes right now? ftruncate only
+// sets a length; the pages arrive on first touch, and if there is no room then
+// the toucher is killed by SIGBUS. Docker gives a container 64 MB of /dev/shm
+// by default, so that is an ordinary way to lose a process. This is a check,
+// not a reservation: another writer can still take the space afterwards, and
+// reserving would commit a whole ring's memory up front. A filesystem that
+// does not report its size (macOS shm, an unlimited tmpfs) passes.
+inline bool seg_has_room(int fd, size_t len) noexcept {
+    struct statvfs vfs;
+    if (::fstatvfs(fd, &vfs) != 0 || vfs.f_blocks == 0) return true;
+    const uint64_t unit = vfs.f_frsize != 0 ? vfs.f_frsize : vfs.f_bsize;
+    if (unit == 0) return true;
+    // Divided, not multiplied: free blocks * unit can exceed 64 bits.
+    return static_cast<uint64_t>(len) / unit <=
+           static_cast<uint64_t>(vfs.f_bfree);
+}
+}  // namespace detail
+#endif
+
 // Create `name` exclusively, owner-only (NFR-S1), and fix its size at `len`.
 // Returns kSegInvalid on failure with err_out set; a name collision reports
 // EEXIST. Sizing is ONE-SHOT: macOS forbids re-truncating an shm object, so
@@ -493,8 +517,9 @@ inline SegHandle seg_create(const char* name, size_t len, SegBacking backing,
         err_out = errno;
         return kSegInvalid;
     }
-    if (ftruncate(fd, static_cast<off_t>(len)) != 0) {
-        err_out = errno;
+    const bool room = detail::seg_has_room(fd, len);
+    if (!room || ftruncate(fd, static_cast<off_t>(len)) != 0) {
+        err_out = room ? errno : ENOSPC;
         seg_close(fd);
         (void)seg_unlink(name);
         return kSegInvalid;
@@ -617,8 +642,9 @@ inline SegHandle seg_create_file(const char* path, size_t len,
         err_out = errno;
         return kSegInvalid;
     }
-    if (::ftruncate(fd, static_cast<off_t>(len)) != 0) {
-        err_out = errno;
+    const bool room = detail::seg_has_room(fd, len);
+    if (!room || ::ftruncate(fd, static_cast<off_t>(len)) != 0) {
+        err_out = room ? errno : ENOSPC;
         seg_close(fd);
         (void)::unlink(path);  // leave nothing behind, exactly as seg_create
         return kSegInvalid;
@@ -790,6 +816,12 @@ inline size_t page_size() noexcept {
     return (ps != 0 && (ps & (ps - 1)) == 0) ? ps : 4096;
 }
 
+// --- the header's mutex and condvars ----------------------------------------
+// The library initializes these and never waits on them (see park_wait_cursor).
+// They stay because the header layout is frozen and Linux builds before v1.4.0
+// park on them, so a segment must still carry working ones. Everything from here
+// to park_mutex_unlock serves that and the tests that exercise it.
+
 // True where PTHREAD_MUTEX_ROBUST / EOWNERDEAD semantics exist (FR-18).
 #if defined(SHUTTLE_PLATFORM_LINUX)
 constexpr bool kHasRobustMutex = true;
@@ -935,20 +967,39 @@ inline int park_mutex_unlock(ParkMutex* m) noexcept {
 // implementations:
 //
 //   macOS: os_sync_wait_on_address (14.4+, SHARED flag for cross-process).
-//     Chosen over the pshared condvar because a condvar wait can only
-//     return by re-acquiring its mutex — a bare lock that a trylock loop
-//     cannot protect. A peer SIGKILLed inside its (tiny) critical section
-//     would strand a survivor already inside cond_timedwait forever.
-//     Wait-on-address holds NOTHING: there is no ownership to die with,
-//     and the value comparison is atomic with the sleep (no lost wakeup).
+//   Linux: the futex syscall, without FUTEX_PRIVATE_FLAG for the same reason.
 //
-//   Linux: robust pshared mutex + condvar. The cursor==seen recheck under
-//     the lock is the lost-wakeup guard; EOWNERDEAD on either the lock or
-//     the timedwait re-acquisition is absorbed by the recovery above.
+// Neither uses the header's pshared mutex and condvar, because a process can
+// die inside those. A condvar wait only returns by re-acquiring its mutex, and
+// on glibc a condvar is itself stateful: a waiter SIGKILLed inside
+// pthread_cond_timedwait stays counted in its group forever, and a later
+// pthread_cond_signal then blocks, with no timeout, waiting for it to leave.
+// PTHREAD_MUTEX_ROBUST does not cover that; there is no robust condvar. Before
+// v1.4.0 Linux parked that way, and a peer killed while parked and then
+// replaced could hang the survivor for good (tests/park_kill_test.cpp).
+// Waiting on the cursor's address holds NOTHING: the kernel forgets a dead
+// waiter, and the value comparison is atomic with the sleep (no lost wakeup).
 //
-// Both paths are bounded (A3): callers re-evaluate predicates and peer
+// `mu` and `cv` are therefore unused. The header still carries and initializes
+// them: the layout is frozen, and an older peer on Linux still parks on them.
+// Such a mixed pair never gets a direct wake, so it runs on the timeout below.
+//
+// Every path is bounded (A3): callers re-evaluate predicates and peer
 // heartbeats at least every timeout_ns.
 // ---------------------------------------------------------------------
+#if defined(SHUTTLE_PLATFORM_LINUX)
+// A futex is 32 bits wide, so wait on the cursor's low half. Two cursor values
+// that differ only above bit 31 (rings over 4 GiB) look equal to the kernel;
+// that costs one timeout, never a hang.
+inline uint32_t* futex_word(std::atomic<uint64_t>* cursor) noexcept {
+    auto* w = reinterpret_cast<uint32_t*>(cursor);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    ++w;
+#endif
+    return w;
+}
+#endif
+
 inline int park_wait_cursor(std::atomic<uint64_t>* cursor, uint64_t seen,
                             ParkMutex* mu, ParkCond* cv,
                             uint64_t timeout_ns) noexcept {
@@ -978,13 +1029,19 @@ inline int park_wait_cursor(std::atomic<uint64_t>* cursor, uint64_t seen,
     // ETIMEDOUT / EINTR / EAGAIN(value already changed) — all "retry".
     return rc >= 0 ? 0 : errno;
 #else
-    int rc = park_mutex_lock(mu);
-    if (rc != 0) return rc;
-    if (cursor->load(std::memory_order_relaxed) == seen) {
-        cond_timedwait_rel(cv, mu, timeout_ns);  // EOWNERDEAD-aware
-    }
-    park_mutex_unlock(mu);
-    return 0;
+    (void)mu;
+    (void)cv;
+    // SYS_futex takes the kernel's own timespec: two longs, whatever width the
+    // C library gives time_t. The timeout is relative, on CLOCK_MONOTONIC.
+    const struct {
+        long sec;
+        long nsec;
+    } rel = {static_cast<long>(timeout_ns / 1000000000ull),
+             static_cast<long>(timeout_ns % 1000000000ull)};
+    const long rc = ::syscall(SYS_futex, futex_word(cursor), FUTEX_WAIT,
+                              static_cast<uint32_t>(seen), &rel, nullptr, 0);
+    // ETIMEDOUT / EINTR / EAGAIN(value already changed) — all "retry".
+    return rc == 0 ? 0 : errno;
 #endif
 }
 
@@ -1000,12 +1057,12 @@ inline void park_wake_cursor(std::atomic<uint64_t>* cursor, ParkMutex* mu,
     os_sync_wake_by_address_any(static_cast<void*>(cursor), sizeof(uint64_t),
                                 OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 #else
-    // Signal under the lock so the waiter's recheck-then-wait is atomic
-    // with respect to this signal (no lost wakeup).
-    if (park_mutex_lock(mu) == 0) {
-        pthread_cond_signal(cv);
-        park_mutex_unlock(mu);
-    }
+    (void)mu;
+    (void)cv;
+    // Wake everyone: SPSC means one waiter at most, but a stopped process left
+    // over from a replaced peer must not be able to absorb the only wake.
+    (void)::syscall(SYS_futex, futex_word(cursor), FUTEX_WAKE, INT32_MAX,
+                    nullptr, nullptr, 0);
 #endif
 }
 
@@ -1087,19 +1144,18 @@ inline int hugetlb_object_exists_fs(const char* name) noexcept {
 // and a sub-second remainder; Linux uses CLOCK_MONOTONIC; macOS uses
 // CLOCK_UPTIME_RAW (see below).
 //
-// THE CONTRACT EVERY CALLER MAY RELY ON, on all three platforms:
+// THE CONTRACT EVERY CALLER MAY RELY ON:
 //   1. Monotonic and system-wide, so a timestamp taken in one process can be
 //      subtracted from one taken in another on the same host (bench/ does
 //      exactly this: the producer stamps the payload head, the consumer
 //      differences it).
 //   2. Frozen while the machine is suspended, so an elapsed-time budget
-//      cannot be burned by seconds in which no peer was scheduled.
+//      cannot be burned by seconds in which no peer was scheduled. Linux and
+//      macOS only: not established for Windows' QueryPerformanceCounter.
 //   3. Ticks at the real-time rate to within measurement noise while awake.
 // It is NOT an absolute-deadline source for any timed wait in this file: the
 // macOS park path takes a RELATIVE timeout (os_sync_wait_on_address_with_-
-// timeout / pthread_cond_timedwait_relative_np) and the Linux condvar builds
-// its absolute deadline from its own clock_gettime(CLOCK_MONOTONIC) inside
-// cond_timedwait_rel(). No value from here is ever handed to the kernel, so
+// timeout), and so does the Linux one (FUTEX_WAIT). No value from here is ever handed to the kernel, so
 // changing this clock cannot desynchronize a wait. Keep it that way: if a
 // caller ever needs an ABSOLUTE deadline for a wait primitive, it must read
 // the clock that primitive names, not this function.
@@ -1113,8 +1169,8 @@ inline int hugetlb_object_exists_fs(const char* name) noexcept {
 //   - Sleep semantics, which move in the RIGHT direction. Darwin's
 //     CLOCK_MONOTONIC keeps incrementing while the system is asleep;
 //     CLOCK_UPTIME_RAW does not (clock_gettime(3)). Linux's CLOCK_MONOTONIC
-//     already excludes suspend, so this makes the three platforms agree on
-//     rule 2 above instead of macOS being the odd one out. It also puts the
+//     already excludes suspend, so this makes the two platforms agree on
+//     rule 2 above. It also puts the
 //     heartbeat-staleness clock (spsc.hpp StaleTracker) on the SAME time base
 //     as the macOS park timeout, which is OS_CLOCK_MACH_ABSOLUTE_TIME: a
 //     laptop that suspends for a minute with a peer parked now freezes the

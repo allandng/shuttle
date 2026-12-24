@@ -1,11 +1,9 @@
-# Publish a GitHub Release. Two triggers:
-#   - push of a version tag (v*): the annotated tag's message becomes the
-#     release notes (--notes-from-tag), curated at tag time.
-#   - workflow_dispatch with a tag input: creates the tag at the dispatched
-#     ref and publishes the release, taking notes from
-#     .github/releases/<tag>.md when that file exists (falling back to
-#     GitHub's generated notes). This path exists for environments that can
-#     push branches but not tags.
+# Publish a GitHub Release, after checking the tag and passing the whole of CI.
+# Two triggers:
+#   - push of a version tag: the annotated tag's message becomes the notes.
+#   - workflow_dispatch with a tag: creates the tag at the dispatched commit.
+#     Notes come from .github/releases/<tag>.md if it exists, else GitHub
+#     generates them. For environments that can push branches but not tags.
 name: Release
 
 on:
@@ -14,33 +12,58 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (created at the dispatched ref if it does not exist)"
+        description: "Tag to release, vX.Y.Z (created at the dispatched commit if it does not exist)"
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-publish-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+# The tag is user input. It reaches scripts through the environment only; never
+# write ${{ inputs.tag }} inside a `run:` block.
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+      - name: Check the tag against the source
+        run: sh .github/workflows/check-release-tag.sh "$TAG" "$GITHUB_SHA"
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [validate, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release (dispatched)
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            NOTES=".github/releases/${INPUT_TAG}.md"
-            if [ -f "$NOTES" ]; then
-              gh release create "$INPUT_TAG" --target "$GITHUB_SHA" \
-                --title "Shuttle $INPUT_TAG" --notes-file "$NOTES"
-            else
-              gh release create "$INPUT_TAG" --target "$GITHUB_SHA" \
-                --title "Shuttle $INPUT_TAG" --generate-notes
-            fi
+          notes=".github/releases/$TAG.md"
+          if [ -f "$notes" ]; then
+            set -- --notes-file "$notes"
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag \
-              --title "Shuttle $GITHUB_REF_NAME" --notes-from-tag
+            set -- --generate-notes
           fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Shuttle $TAG" "$@"
+      - name: Create the release (pushed tag)
+        if: github.event_name == 'push'
+        # checkout leaves a lightweight tag behind, without the annotation that
+        # --notes-from-tag reads, so fetch the real one over it.
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --title "Shuttle $TAG" --notes-from-tag

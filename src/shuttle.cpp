@@ -1,6 +1,9 @@
 #include "shuttle/shuttle.hpp"
 
 #include <cerrno>
+#include <cstdint>
+#include <memory>
+#include <new>
 
 #include "shuttle/platform.hpp"  // seam: seg_*, sleep_us, monotonic_ns, ...
 
@@ -15,6 +18,19 @@ void set_err(int* err, int code) noexcept {
 }
 
 constexpr uint64_t kInitWaitNs = 5ull * 1000000000ull;
+
+// Can data_offset + capacity (plus the backing's page rounding) be expressed as
+// an object size at all? Object sizes are signed 64-bit on every platform here
+// and mapping lengths are size_t. Without this the sum wraps, and a huge
+// capacity yields a tiny segment whose header claims the huge one. Subtraction
+// against a checked floor, as everywhere else (see validate_header).
+bool segment_len_ok(uint64_t data_offset, uint64_t capacity,
+                    SegBacking backing) noexcept {
+    constexpr uint64_t kSizeMax = static_cast<uint64_t>(SIZE_MAX);
+    constexpr uint64_t kOffMax = static_cast<uint64_t>(INT64_MAX);
+    const uint64_t limit = kSizeMax < kOffMax ? kSizeMax : kOffMax;
+    return capacity <= limit - data_offset - seg_huge_page_size(backing);
+}
 
 // Everything create() decided before the segment object existed, plus the one
 // thing the two namespaces disagree about (`file`: is `id` an shm name or an
@@ -70,11 +86,14 @@ int file_err(int e) noexcept {
 // nothing is left behind.
 Channel* publish_segment(SegHandle seg, size_t map_len, const SegPlan& p,
                          int* err) {
-    void* base = seg_map(seg, map_len);
+    // Allocated before the segment is published: a failure afterwards would
+    // leave a live name behind with nobody holding it.
+    std::unique_ptr<Channel> ch(new (std::nothrow) Channel{});
+    void* base = ch != nullptr ? seg_map(seg, map_len) : nullptr;
     if (base == nullptr) {
         seg_close(seg);
         destroy_segment(p);
-        set_err(err, p.map_fail_code);
+        set_err(err, ch != nullptr ? p.map_fail_code : kErrSys);
         return nullptr;
     }
     // POSIX drops the handle now (kSegInvalid); Windows RETAINS it in the
@@ -114,7 +133,8 @@ Channel* publish_segment(SegHandle seg, size_t map_len, const SegPlan& p,
     h->init_state.store(kInitReady, std::memory_order_release);
 
     set_err(err, kOk);
-    return new Channel{base, map_len, h, seg_keep};
+    *ch = Channel{base, map_len, h, seg_keep};
+    return ch.release();
 }
 
 // The counterpart for the opening side: everything after the segment handle
@@ -128,14 +148,24 @@ Channel* attach_segment(SegHandle seg, int* err) {
     // until the object is mapped, and a legitimately small v1 segment must not
     // be rejected just because the v2 header is bigger. The per-version
     // geometry check below is what enforces the actual size requirement.
-    const int64_t seg_len = seg_size(seg);
+    //
+    // Zero bytes is different: it is what a creator between creating the object
+    // and sizing it looks like, so give it the same deadlined wait as an
+    // unpublished init_state instead of calling a healthy channel corrupt.
+    const uint64_t deadline = monotonic_ns() + kInitWaitNs;
+    int64_t seg_len = seg_size(seg);
+    while (seg_len == 0 && monotonic_ns() <= deadline) {
+        sleep_us(1000);
+        seg_len = seg_size(seg);
+    }
     if (seg_len < static_cast<int64_t>(kDataOffsetV1)) {
         seg_close(seg);
         set_err(err, kErrCorrupt);
         return nullptr;
     }
     const size_t map_len = static_cast<size_t>(seg_len);
-    void* base = seg_map(seg, map_len);
+    std::unique_ptr<Channel> ch(new (std::nothrow) Channel{});
+    void* base = ch != nullptr ? seg_map(seg, map_len) : nullptr;
     if (base == nullptr) {
         seg_close(seg);
         set_err(err, kErrSys);
@@ -150,7 +180,6 @@ Channel* attach_segment(SegHandle seg, int* err) {
     // guard that keeps a STALE FILE (a file-backed segment left by a previous
     // boot, or any other file entirely) from hanging an opener forever: garbage
     // that never says kInitReady costs 5 s and then kErrInitTimeout.
-    const uint64_t deadline = monotonic_ns() + kInitWaitNs;
     while (h->init_state.load(std::memory_order_acquire) != kInitReady) {
         if (monotonic_ns() > deadline) {
             seg_unmap(base, map_len);
@@ -172,6 +201,17 @@ Channel* attach_segment(SegHandle seg, int* err) {
         set_err(err, verdict);
         return nullptr;
     }
+    // The cursors are live, so they are not validate_header()'s business, but
+    // each one alone never exceeds the capacity. One that does would be used as
+    // an offset past the mapping by the first read or write.
+    if (h->write.load(std::memory_order_relaxed) > h->data_capacity ||
+        h->read.load(std::memory_order_relaxed) > h->data_capacity ||
+        h->watermark.load(std::memory_order_relaxed) > h->data_capacity) {
+        seg_unmap(base, map_len);
+        seg_close(seg_keep);
+        set_err(err, kErrCorrupt);
+        return nullptr;
+    }
 
     // The opener's mapping is independent of the creator's; if the creator
     // opted into THP, advise this mapping too (advisory, ignores unknown bits
@@ -191,7 +231,8 @@ Channel* attach_segment(SegHandle seg, int* err) {
         advise_huge_pages(base, map_len);
 
     set_err(err, kOk);
-    return new Channel{base, map_len, h, seg_keep};
+    *ch = Channel{base, map_len, h, seg_keep};
+    return ch.release();
 }
 
 }  // namespace
@@ -262,6 +303,11 @@ Channel* create(const char* name, size_t capacity_bytes,
     // demands, so it stops at kErrCorrupt instead of misparsing every frame
     // (deliberate; see header.hpp's kFlagAlignedSpans and docs/API.md).
     const uint64_t data_offset = data_offset_for(version, flags, page);
+
+    if (!segment_len_ok(data_offset, capacity_bytes, backing)) {
+        set_err(err, kErrInvalidArgs);
+        return nullptr;
+    }
 
     // hugetlbfs sizes objects in whole huge pages, so the mapping may cover
     // more than data_offset + capacity_bytes. data_capacity below still
@@ -351,6 +397,10 @@ Channel* create_file(const char* path, size_t capacity_bytes,
     const uint32_t version =
         (flags & kFlagStats) != 0 ? kVersionStats : kVersion;
     const uint64_t data_offset = data_offset_for(version, flags, page);
+    if (!segment_len_ok(data_offset, capacity_bytes, SegBacking::kFile)) {
+        set_err(err, kErrInvalidArgs);
+        return nullptr;
+    }
     // No rounding: a file has no granularity of its own (seg_map_len is the
     // identity for kFile). The one-shot ftruncate below therefore sizes the
     // object to exactly what the geometry needs.

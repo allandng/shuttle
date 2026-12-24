@@ -184,7 +184,7 @@ int shuttle_cuda_open(const shuttle_cuda_desc* d, void** out_ptr,
 
 /* Consumer side: release a pointer obtained from shuttle_cuda_open. Decrements
  * the cache refcount and calls cudaIpcCloseMemHandle on the last reference.
- * out_ptr may be the biased pointer shuttle_cuda_open returned. Returns
+ * out_ptr must be exactly the pointer shuttle_cuda_open returned. Returns
  * SHUTTLE_CUDA_OK, SHUTTLE_CUDA_ERR_NOT_OPEN, or SHUTTLE_CUDA_ERR_CUDA. */
 int shuttle_cuda_close(void* out_ptr, int* cuda_err);
 

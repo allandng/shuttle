@@ -60,6 +60,16 @@
 //! (holding message N, a second acquire returns N, so peeking is the only way
 //! to see N+1). Neither weakens the two compile-time guarantees above.
 //!
+//! # One producer, one consumer
+//!
+//! A channel has exactly one producer and one consumer, across all processes.
+//! The types stop one *handle* from being used both ways or twice at once, but
+//! nothing stops a program from opening the same name twice and calling
+//! [`Channel::into_producer`] on both handles. **Do not do that.** Neither
+//! producer knows about the other's reservation, so both can hold a
+//! `&mut [u8]` over the same shared bytes, and the ring's contents are
+//! undefined from then on. The C layer cannot detect this either.
+//!
 //! # Blocking
 //!
 //! Blocking is the default: the C layer spins briefly, then parks (it does not
@@ -84,13 +94,6 @@ mod error;
 
 pub use error::{Error, Result};
 use error::check;
-
-/// Starting buffer for [`Consumer::read_owned`]. The ABI has no way to query
-/// `max_payload` on an opened handle, so the copy read sizes itself.
-const DEFAULT_READ_CAP: usize = 1 << 16;
-/// Ceiling for that growth, so a corrupt length cannot drive an unbounded
-/// allocation loop.
-const MAX_READ_CAP: usize = 1 << 31;
 
 /// Create-time flags for [`Channel::create_with`] (`SHUTTLE_CREATE_*`, v1.1).
 ///
@@ -314,9 +317,7 @@ impl Channel {
     /// `capacity` is bounded by the filesystem rather than by RAM (or by
     /// `/dev/shm`) and the OS page cache decides which pages stay resident.
     /// Nothing else about the channel changes: same framing, same header, same
-    /// crash story — on Linux a peer that dies holding the park mutex still
-    /// hands the survivor `EOWNERDEAD`, which the library recovers from, and the
-    /// heartbeat still bounds every blocking wait.
+    /// crash story — the heartbeat still bounds every blocking wait.
     ///
     /// `path` must be **absolute**. A relative or empty path is
     /// [`Error::InvalidArgs`], because a channel's identity must not depend on
@@ -420,18 +421,38 @@ impl Channel {
     }
 
     /// Bind this handle as the producer.
+    ///
+    /// The channel must not have another producer: see
+    /// [One producer, one consumer](crate#one-producer-one-consumer).
     pub fn into_producer(self) -> Producer {
         let me = ManuallyDrop::new(self);
+        // The C layer binds a role on first use, and until then keepalive
+        // vouches for the consumer side too, which would hide a dead peer. Take
+        // the role now: a span no channel can hold is refused before
+        // anything is touched, but the role sticks.
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the handle is live and ptr is a valid out-param.
+        unsafe {
+            sys::shuttle_acquire_write(me.ch, &mut ptr, usize::MAX, sys::SHUTTLE_NONBLOCK)
+        };
         Producer { ch: me.ch }
     }
 
     /// Bind this handle as the consumer.
+    ///
+    /// The channel must not have another consumer: see
+    /// [One producer, one consumer](crate#one-producer-one-consumer).
     pub fn into_consumer(self) -> Consumer {
         let me = ManuallyDrop::new(self);
+        // Take the role now, for the reason given in into_producer. Peeking is
+        // read-only, and any error in the segment will show up again on read.
+        let _ = peek_of(me.ch);
         Consumer { ch: me.ch }
     }
 
-    /// Bump this side's heartbeat without transferring data.
+    /// Bump both sides' heartbeats, because this handle has no role yet. That
+    /// can hide a dead peer, so prefer [`Producer::keepalive`] or
+    /// [`Consumer::keepalive`].
     pub fn keepalive(&self) {
         // SAFETY: self.ch is a live handle for as long as `self` exists.
         unsafe { sys::shuttle_keepalive(self.ch) };
@@ -543,6 +564,36 @@ impl Producer {
         self.acquire_write_flags(len, sys::SHUTTLE_NONBLOCK)
     }
 
+    /// Finish a reservation that was dropped, or whose commit failed, by
+    /// publishing its first `actual_len` bytes.
+    ///
+    /// The C ABI has no cancel, so an abandoned [`Reservation`] stays
+    /// outstanding and every later write fails with [`Error::InvalidArgs`].
+    /// This is the way out: `commit_write(0)` sends one empty message and the
+    /// producer works again.
+    ///
+    /// ```no_run
+    /// # use shuttle::Channel;
+    /// # fn fill(_: &mut [u8]) -> Option<usize> { None }
+    /// # let mut producer = Channel::open("/demo")?.into_producer();
+    /// let mut span = producer.acquire_write(4096)?;
+    /// match fill(span.as_mut_slice()) {
+    ///     Some(n) => span.commit(n)?,
+    ///     None => producer.commit_write(0)?, // `span` abandoned
+    /// }
+    /// # Ok::<(), shuttle::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgs`] if no reservation is outstanding or `actual_len`
+    /// is longer than it; in the second case it stays outstanding.
+    pub fn commit_write(&mut self, actual_len: usize) -> Result<()> {
+        // SAFETY: the handle is live. `&mut self` means no Reservation is, so
+        // nobody holds a slice into the span this publishes.
+        check(unsafe { sys::shuttle_commit_write(self.ch, actual_len) })
+    }
+
     /// Bump this side's heartbeat without transferring data.
     ///
     /// A peer that is alive but makes no calls is indistinguishable from a
@@ -632,11 +683,9 @@ impl Consumer {
 
     /// Copy path into an owned `Vec`.
     ///
-    /// The ABI exposes no way to query `max_payload` on an opened handle, so
-    /// this starts from a 64 KiB buffer and doubles on [`Error::TooBig`]. That
-    /// retry is well-defined precisely because an oversized copy read leaves
-    /// the message queued. Use [`Consumer::read_into`] when you own a buffer,
-    /// or [`Consumer::acquire_read`] when you want no copy at all.
+    /// The `Vec` is allocated at exactly the message's length, whatever that
+    /// is. Use [`Consumer::read_into`] when you own a buffer, or
+    /// [`Consumer::acquire_read`] when you want no copy at all.
     pub fn read_owned(&mut self) -> Result<Vec<u8>> {
         self.read_owned_flags(0)
     }
@@ -752,19 +801,10 @@ impl Consumer {
     }
 
     fn read_owned_flags(&mut self, flags: i32) -> Result<Vec<u8>> {
-        let mut cap = DEFAULT_READ_CAP;
-        loop {
-            let mut buf = vec![0u8; cap];
-            match self.read_into_flags(&mut buf, flags) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    return Ok(buf);
-                }
-                // The message is still queued; grow and ask again.
-                Err(Error::TooBig) if cap < MAX_READ_CAP => cap *= 2,
-                Err(e) => return Err(e),
-            }
-        }
+        let msg = self.acquire_read_flags(flags)?;
+        let owned = msg.to_vec();
+        msg.release()?;
+        Ok(owned)
     }
 
     fn acquire_read_flags(&mut self, flags: i32) -> Result<Borrowed<'_>> {
@@ -802,10 +842,11 @@ impl Drop for Consumer {
 /// The C ABI has no cancel — a reservation ends only at
 /// `shuttle_commit_write` — so this type does not invent one, and does not
 /// implement `Drop`. Dropping a `Reservation` without committing publishes
-/// nothing and leaves the reservation outstanding; the next `acquire_write` on
-/// that producer then returns [`Error::InvalidArgs`]. Committing zero bytes is
-/// the way to release a span you decided not to use, at the cost of an empty
-/// message on the wire.
+/// nothing and leaves the reservation outstanding; the next write or
+/// `acquire_write` on that producer then returns [`Error::InvalidArgs`].
+/// Committing zero bytes is the way to release a span you decided not to use,
+/// at the cost of an empty message on the wire. If the `Reservation` is already
+/// gone, [`Producer::commit_write`] does the same.
 pub struct Reservation<'a> {
     ptr: *mut u8,
     len: usize,
@@ -871,6 +912,12 @@ impl<'a> Reservation<'a> {
     /// is the release edge that makes the payload visible to the consumer.
     ///
     /// Consumes the reservation, so a double commit cannot happen.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgs`] if `actual_len` is longer than the reservation.
+    /// Nothing is published and the span stays outstanding; finish it with
+    /// [`Producer::commit_write`].
     pub fn commit(self, actual_len: usize) -> Result<()> {
         // SAFETY: the handle is live (the producer is borrowed for 'a) and a
         // reservation is outstanding.
@@ -881,6 +928,12 @@ impl<'a> Reservation<'a> {
     pub fn commit_all(self) -> Result<()> {
         let len = self.len;
         self.commit(len)
+    }
+}
+
+impl fmt::Debug for Reservation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reservation").field("len", &self.len).finish_non_exhaustive()
     }
 }
 
@@ -1004,6 +1057,12 @@ impl<'a> Drop for Borrowed<'a> {
         // is discarded — a Drop has nowhere to report it; call
         // Borrowed::release when the code matters.
         unsafe { sys::shuttle_release_read(self.ch) };
+    }
+}
+
+impl fmt::Debug for Borrowed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Borrowed").field("len", &self.len).finish_non_exhaustive()
     }
 }
 

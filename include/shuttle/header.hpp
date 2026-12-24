@@ -77,7 +77,7 @@ constexpr uint32_t kFlagStats = 0x8;
 // merely IGNORED this bit would misparse every frame, because the bit changes
 // the on-segment framing rather than adding to it. Ignoring is therefore not an
 // option, and the geometry is what enforces it — an aligned segment's
-// data_offset (4096) is not the value the unaligned rule demands (1280/1536),
+// data_offset (one page) is not the value the unaligned rule demands (1280/1536),
 // so a binary that does not know the bit REJECTS the segment at its geometry
 // check with kErrCorrupt. Corrupt rather than kErrBadVersion is the deliberate,
 // accurate verdict: the offset genuinely disagrees with the layout rule that

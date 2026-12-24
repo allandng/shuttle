@@ -184,7 +184,7 @@ extern "C" {
  *     [8-byte length][pad to page][payload][pad to page]
  * so the payload sits one page into the frame and the frame stride is
  * page + round_up(len, page). The alignment unit is the SYSTEM page (4096 on
- * every supported target), including on a hugetlbfs-backed segment — rounding
+ * x86-64, 16384 on Apple silicon), including on a hugetlbfs-backed segment — rounding
  * small messages to 2 MB or 1 GB would be a different, much worse trade.
  *
  * COSTS, stated plainly:
@@ -278,8 +278,7 @@ int shuttle_unlink(const char* name);
  * PLATFORM: POSIX only this pass. On Windows the argument checks above still
  * apply (a malformed path is still SHUTTLE_ERR_INVALID_ARGS), and any call that
  * gets past them returns SHUTTLE_ERR_SYS — the platform seam reports ENOTSUP —
- * having created nothing. A documented parity gap, like the absent
- * robust-mutex recovery there. */
+ * having created nothing. A documented parity gap. */
 shuttle_channel* shuttle_create_file(const char* path, size_t capacity_bytes,
                                      size_t max_payload_bytes,
                                      uint32_t create_flags, int* err);

@@ -15,10 +15,10 @@
 //! **bindgen is deliberately not used.** It would pull libclang into every
 //! build of a crate whose entire job is eleven stable signatures that cannot
 //! change without an ABI break. The same decision is recorded for the
-//! reference bindings in `tests/ffi/rust/shuttle.rs`. The cost is that a drift
-//! between this file and the header would not be caught by the compiler — it
-//! is caught by the repo's byte-exact FFI integration tests instead, and by
-//! this crate's own layout assertions on [`shuttle_stats`].
+//! reference bindings in `tests/ffi/rust/shuttle.rs`. The cost is that the
+//! compiler cannot catch a drift between this file and the header, so
+//! `tests/header.rs` reads the header and compares every constant, signature
+//! and struct field with this file.
 //!
 //! Everything here is `unsafe` to call. Use the `shuttle` crate for a safe
 //! interface; this one exists so that a caller who needs the raw ABI can have

@@ -231,7 +231,7 @@ bool load_u64(const char* path, uint64_t* out) {
 }
 
 int run_driver(const char* self) {
-    char tag[32], shm[32], sock[64], out_s[64], out_u[64];
+    char tag[8], shm[32], sock[64], out_s[64], out_u[64];
     std::snprintf(tag, sizeof tag, "%d", static_cast<int>(getpid()) % 100000);
     std::snprintf(shm, sizeof shm, "/shnc.%s", tag);
     std::snprintf(sock, sizeof sock, "/tmp/shnc.%s.sock", tag);

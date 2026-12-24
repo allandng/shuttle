@@ -28,8 +28,8 @@ except shuttle_ipc.LibraryNotFoundError as exc:  # pragma: no cover
                 allow_module_level=True)
 
 CAPACITY = 1 << 20
-# Deliberately larger than the adaptive copy-read's starting buffer (64 KiB),
-# so test_read_sizes_itself_on_an_opened_handle actually exercises the growth.
+# Larger than any default buffer, so test_read_sizes_itself_on_an_opened_handle
+# is a real test of a message whose size the reader cannot know in advance.
 MAX_PAYLOAD = 1 << 17
 
 _counter = [0]
@@ -124,7 +124,7 @@ def test_empty_message_roundtrips(pair):
 def test_read_sizes_itself_on_an_opened_handle(pair):
     producer, consumer = pair
     # The opener cannot know max_payload (the ABI has no getter), so read()
-    # starts at 64 KiB and grows on MSG_TOO_LARGE — the message stays queued.
+    # takes the length from the message itself.
     assert consumer.max_payload is None
     payload = os.urandom(MAX_PAYLOAD)
     producer.write(payload)
@@ -751,6 +751,8 @@ def test_explicit_path_beats_the_environment():
 
 def test_missing_library_raises_library_not_found(monkeypatch):
     monkeypatch.delenv("SHUTTLE_C_LIB", raising=False)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    monkeypatch.delenv("DYLD_LIBRARY_PATH", raising=False)
     monkeypatch.setattr(shuttle_ipc._ffi.ctypes.util, "find_library",
                         lambda name: None)
     with pytest.raises(shuttle_ipc.LibraryNotFoundError):

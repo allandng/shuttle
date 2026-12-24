@@ -115,7 +115,7 @@ pid_t spawn_role(const char* self, std::vector<std::string> args) {
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
     pid_t pid = 0;
-    if (posix_spawn(&pid, self, nullptr, nullptr, argv.data(), environ) != 0)
+    if (posix_spawnp(&pid, self, nullptr, nullptr, argv.data(), environ) != 0)
         return -1;
     return pid;
 }
@@ -463,6 +463,22 @@ int run_pair(const char* self, const std::string& cons_role,
     return fails;
 }
 
+// Removes a transport's files and segment on every way out of the bench,
+// failures included. Removing something already gone is harmless.
+struct Cleanup {
+    const char* shm;
+    const char* rendezvous;
+    std::string lat, frames;
+    ~Cleanup() {
+        if (shm != nullptr) shuttle::unlink(shm);
+        if (rendezvous != nullptr) unlink(rendezvous);
+        for (const std::string& p : {lat, frames}) {
+            unlink(p.c_str());
+            unlink((p + ".win").c_str());  // write_window's file
+        }
+    }
+};
+
 int bench_transport(const char* self, const char* tag, RunResult* rr) {
     char tmp[64], out[96], rdv[96];
     std::snprintf(tmp, sizeof tmp, "%d", static_cast<int>(getpid()) % 100000);
@@ -478,6 +494,12 @@ int bench_transport(const char* self, const char* tag, RunResult* rr) {
     } else {
         std::snprintf(rdv, sizeof rdv, "/tmp/shb.http.%s.port", tmp);
     }
+
+    char out2[96];
+    std::snprintf(out2, sizeof out2, "/tmp/shb.%s.%s.frames", tag, tmp);
+    const bool is_shm = std::strcmp(tag, "shu") == 0;
+    const Cleanup cleanup{is_shm ? rdv : nullptr, is_shm ? nullptr : rdv, out,
+                          out2};
 
     // 50 MB blob workload.
     if (std::strcmp(tag, "shu") == 0) {
@@ -500,8 +522,6 @@ int bench_transport(const char* self, const char* tag, RunResult* rr) {
     if (!load_stats(out, kBlobWarmup, &rr->blob)) return 1;
 
     // 16 KB frame stream (throughput, informational).
-    char out2[96];
-    std::snprintf(out2, sizeof out2, "/tmp/shb.%s.%s.frames", tag, tmp);
     if (std::strcmp(tag, "shu") == 0) {
         shuttle::unlink(rdv);
         int err = 0;

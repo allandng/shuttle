@@ -129,7 +129,7 @@ Channel* open_file(const char* path, int* err);
 
 // FILE-BACKED unlink (v1.4): remove the file. Live mappings survive (POSIX
 // unlink semantics), exactly as for a name. kOk / kErrInvalidArgs /
-// kErrNotFound / kErrSys.
+// kErrNotFound / kErrNameTooLong / kErrSys.
 int unlink_file(const char* path);
 
 // FR-3 / NFR-S2: the pure, post-map half of open()'s validation — magic,

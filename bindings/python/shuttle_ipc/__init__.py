@@ -36,15 +36,16 @@ Opt-in create-time behavior arrives through ``Channel.create(..., flags=...)``
 pages.
 
 Finding the library, in order: an explicit path argument, then the
-``SHUTTLE_C_LIB`` environment variable, then
-``ctypes.util.find_library("shuttle_c")``. See README.md.
+``SHUTTLE_C_LIB`` environment variable, then the platform's own search. See
+README.md.
 """
 
-from ._ffi import (ABI_VERSION, CREATE_ALIGNED_SPANS, CREATE_HUGEPAGES,
-                   CREATE_HUGETLB_1GB, CREATE_HUGETLB_2MB, CREATE_STATS,
-                   DROP_NEWEST, NONBLOCK, Library, load_library,
+from ._ffi import (ABI_VERSION, CREATE_ALIGNED_SPANS, CREATE_FILE_BACKED,
+                   CREATE_HUGEPAGES, CREATE_HUGETLB_1GB, CREATE_HUGETLB_2MB,
+                   CREATE_STATS, DROP_NEWEST, NONBLOCK, Library, load_library,
                    resolve_library_path)
-from .channel import (BorrowedMessage, Channel, Reservation, Stats, unlink)
+from .channel import (BorrowedMessage, Channel, Reservation, Stats, unlink,
+                      unlink_file)
 from .errors import (DROPPED, ERR_BAD_MAGIC, ERR_BAD_VERSION,
                      ERR_CAPACITY_TOO_SMALL, ERR_CORRUPT, ERR_EXISTS,
                      ERR_INIT_TIMEOUT, ERR_INVALID_ARGS, ERR_MSG_TOO_LARGE,
@@ -67,6 +68,7 @@ __all__ = [
     "Reservation",
     "Stats",
     "unlink",
+    "unlink_file",
     # library discovery
     "Library",
     "load_library",
@@ -80,6 +82,7 @@ __all__ = [
     "CREATE_HUGETLB_1GB",
     "CREATE_STATS",
     "CREATE_ALIGNED_SPANS",
+    "CREATE_FILE_BACKED",
     # errors
     "ShuttleError",
     "LibraryNotFoundError",

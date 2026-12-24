@@ -6,17 +6,37 @@ the part that makes the entry worth keeping — what they do **not** establish.
 An experiment that answered nothing is still recorded, labeled inconclusive.
 
 Related: [API.md](API.md) for what each feature is, [ROADMAP.md](ROADMAP.md)
-for what is still open, and the README's **Benchmark honesty** section for the
-rules these entries are held to.
+for what is still open, and
+[Reading the benchmark](ARCHITECTURE.md#reading-the-benchmark) for how to
+interpret the published figures.
 
-Every number in **E1–E5** was produced by a run on the machine described below;
-**E6** and **E7** ran on a different host and each carries its own environment
-table. Entries are not automatically comparable to one another: E7 changed the
-16 KB stream metric, so a stream figure from E1 or E6 cannot be read as a trend
-against one from E7, and each entry says so where it matters. The
-README's **Benchmark honesty** rules bind this file: nothing measured on a
-virtualized host is a headline figure, and each entry says so on its own rather
-than relying on the reader remembering the header.
+## Summary
+
+| Entry | Question | Answer | Status |
+|---|---|---|---|
+| [E1](#e1--three-transport-benchmark-on-current-head) (2026-08-08, Linux VM) | Did the opt-in features slow the default path? | No regression seen. 63.5 µs median for 50 MB. The p99 did not repeat between runs | Current for the 50 MB figures. 16 KB stream column superseded by E7 |
+| [E2](#e2--page-aligned-spans-vs-classic-framing-throughput-and-fragmentation) (2026-08-08, Linux VM) | What do aligned spans cost? | Half the ring at 4 KiB, nothing worth counting at 1 MiB. Throughput unchanged at 64 KiB and 1 MiB | Current. The faster 4 KiB result is unexplained |
+| [E3](#e3--file-backed-vs-shm-latency) (2026-08-08, Linux VM) | Is a file-backed channel slower? | No measurable difference at 1 MiB and 50 MB, with pages already in memory | Current. The 4 KiB and 64 KiB rows are inconclusive |
+| [E4](#e4--madv_willneed-prefetch-on-a-cold-page-cache) (2026-08-08, Linux VM) | Does the prefetch hint help on a cold cache? | Not on this host: slower overall in all six pairs | Inconclusive for slow storage |
+| [E5](#e5--shuttle_acquire_read-idempotence-observation-not-a-benchmark) (2026-08-08) | What does a second `shuttle_acquire_read` do? | Returns the same message again. API.md was wrong and was corrected | Closed |
+| [E6](#e6--three-transport-benchmark-native-apple-m3-2026-08-17) (2026-08-17, Apple M3) | Do the macOS figures reproduce? | Yes, 5.0 µs, but on a clock that ticked once per microsecond | **Superseded by E7**: latency, ratios and stream figures |
+| [E7, Parts 1–3](#e7--nanosecond-clock-consumer-timed-stream-and-re-measurement-2026-08-17-native-apple-m3-addendum-2026-08-18) (2026-08-17, Apple M3) | What are the figures with a finer clock and a fixed stream metric? | 4.0 µs median, 1,759× over a Unix socket and 1,826× over HTTP | Current; these are the README's figures. The "loaded-host floor" claim is **withdrawn** |
+| [E7 addendum](#addendum-2026-08-18-the-cpu-quiet-run) (2026-08-18, Apple M3) | Does a quieter machine only improve the figures? | No. 4.2 µs median, 1,536× and 1,724×. Stream and CPU figures did improve | Current |
+
+The [worked example](#worked-example-handing-a-large-kv--prefix-cache-to-an-inference-sidecar)
+at the end applies these results to one design. It is not an experiment.
+
+**How to read the entries.**
+
+- Entries are a dated record and are not rewritten. Where a later entry
+  overturns something, a note at that spot says so. References to "the README"
+  mean the README as it was on that date.
+- E1–E5 ran on the Linux machine described below. E6 and E7 ran on a different
+  machine, and each has its own environment table.
+- Do not compare 16 KB stream figures across E7. That entry changed what the
+  metric measures.
+- Nothing here was measured on bare-metal Linux, which is the production target.
+  A figure from a virtual machine is never a headline figure.
 
 ---
 
@@ -50,6 +70,10 @@ retained; the tables quote medians from it faithfully.
 ---
 
 ## E1 — Three-transport benchmark on current HEAD
+
+> **Partly superseded by E7.** The 16 KB stream column uses the old
+> driver-timed metric and cannot be compared with E7. The 50 MB figures stand as
+> the only Linux measurement.
 
 **Why.** The README publishes a virtualized Linux data point taken before this
 branch's features landed. All of them are opt-in, so the default path should be
@@ -401,6 +425,8 @@ re-run this entry before claiming anything.
 
 ## E5 — `shuttle_acquire_read` idempotence (observation, not a benchmark)
 
+> **Closed.** API.md was corrected in 1.4.0. The behavior below is the contract.
+
 **Why.** `docs/API.md` claimed in its borrow rules that a second
 `shuttle_acquire_read` before releasing returns `INVALID_ARGS`, while its
 `shuttle_peek_next` section described the same call as idempotent. Both cannot
@@ -728,6 +754,10 @@ because all three moved to the new window together.
 
 ### Part 3 — re-measurement (`bench_runs3`)
 
+> **One claim withdrawn.** This part was published as a "loaded-host floor" that a
+> quieter machine could only improve on. The addendum below refutes that. The
+> measured figures themselves stand.
+
 **How.** Ten consecutive runs, back to back, plus the CPU-accounting tests:
 
 ```sh
@@ -753,8 +783,9 @@ because all three moved to the new window together.
 | **median of 10** | **4.0** | **7.1** | **6739.8** | **7401.2** | **1758.8×** | **1825.5×** |
 
 The ratio columns are medians of the per-run ratios, not a quotient of the
-median columns; they differ by less than a percent here but the former is the
-honest aggregation.
+median columns. The two differ by about 1% for HTTP and 5% for UDS here
+(corrected; this line used to say "less than a percent" for both), and the
+former is the honest aggregation.
 
 Three things in that table are deliberately not promoted. **Run 6's 32.7 µs
 p99** is one interference sample in a 20-sample set — the highest of the other

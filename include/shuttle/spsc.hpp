@@ -1,9 +1,8 @@
 #pragma once
 
-// Phase 3: the lock-free SPSC data path over the shared segment, promoting
-// the Phase-2-proven BipBuffer protocol onto the header's atomic cursors.
-// Busy-poll on empty/full (parking arrives in Phase 4). No mutex anywhere
-// on this path.
+// The lock-free SPSC data path over the shared segment: the BipBuffer protocol
+// (bipbuffer.hpp) on the header's atomic cursors. A blocked call spins briefly
+// and then parks. The data path itself never takes a mutex.
 //
 // ===================== MEMORY-ORDERING CONTRACT ========================
 // (normative, per amendments A1/A2: FR-17 is satisfied by single-process
@@ -42,6 +41,20 @@
 //   producer can only ever observe the old value (high region occupied)
 //   or 0 (high region freed) — no torn intermediate state exists. The
 //   producer's space arithmetic is conservative under both values.
+//
+// EMPTY REWIND — keeps "any payload <= max_payload eventually goes through"
+//   true when one frame is larger than half the ring. An empty ring rests with
+//   read == write == x for some x > 0, and if neither the tail [x, cap) nor the
+//   head [0, x) holds n contiguous bytes, no amount of consuming frees more:
+//   without a rewind both sides would park forever with fresh heartbeats. The
+//   producer resolves it with a wrap commit that carries no data:
+//   watermark = x (relaxed), then write = 0 (release). That is P2's store pair
+//   from P2's single writer, and it lands in the ordinary wrapped state with
+//   read == watermark, so the consumer's next try_read performs the C2 handoff
+//   (read = 0) and wakes the producer, which then sees the whole ring free.
+//   Observing read == write is exact, not conservative: the consumer cannot
+//   move read past write, so an empty ring stays empty until this producer
+//   commits. This is the one wrapped state with write == 0.
 //
 // STATISTICS COUNTERS (opt-in, kVersionStats segments only) fit this same
 //   single-writer scheme and add NO ordering obligations. stat_msgs_written /
@@ -110,13 +123,12 @@
 // simultaneously — that is the A4 hole this fence pair closes.
 //
 // Belt-and-braces, per A3: even a lost wake cannot strand anyone, because
-// EVERY park is pthread_cond_timedwait with a bounded interval and the
-// predicate is re-checked on each timeout. (Phase 5 adds the heartbeat
-// staleness verdict at those timeouts; Phase 5b adds robust recovery.)
+// EVERY park has a bounded interval and the predicate and the peer's
+// heartbeat are re-checked on each timeout.
 //
-// The mutex guards nothing but the park/wake handshake itself; when the
-// peer is not parked the publishing side pays one fence + one relaxed
-// load — it never touches the mutex (§2.3).
+// Parking takes no lock, so there is nothing a killed peer can leave held.
+// When the peer is not parked the publishing side pays one fence + one
+// relaxed load and makes no system call (§2.3).
 // ========================================================================
 
 #include <atomic>
@@ -157,17 +169,30 @@ constexpr uint64_t kDefaultStaleNs = 5ull * 1000000000ull;  // 5 s
 
 namespace detail {
 // Tracks whether a peer's heartbeat is advancing; process-local.
+//
+// It adds up silence it OBSERVED while blocked, not wall time since the last
+// change. Samples come at least every kParkTimeoutNs, so a longer gap means
+// nobody was looking: the application was between calls, or this process was
+// stopped, or the machine was suspended, and the peer may have been too. Such a
+// gap counts for two park intervals at most.
 struct StaleTracker {
     uint64_t last_hb = 0;
-    uint64_t last_change_ns = 0;
+    uint64_t last_sample_ns = 0;  // 0 = no sample yet
+    uint64_t silent_ns = 0;
     bool stale(uint64_t hb_now, uint64_t threshold_ns) {
         const uint64_t now = monotonic_ns();
-        if (last_change_ns == 0 || hb_now != last_hb) {
+        if (last_sample_ns == 0 || hb_now != last_hb) {
             last_hb = hb_now;
-            last_change_ns = now;
+            last_sample_ns = now;
+            silent_ns = 0;
             return false;
         }
-        return now - last_change_ns > threshold_ns;
+        const uint64_t gap = now - last_sample_ns;
+        last_sample_ns = now;
+        silent_ns += gap < 2 * kParkTimeoutNs ? gap : 2 * kParkTimeoutNs;
+        // Sticky on purpose: until the heartbeat moves, a retry fails at once
+        // instead of costing another threshold (docs/API.md, Liveness).
+        return silent_ns > threshold_ns;
     }
 };
 }  // namespace detail
@@ -335,8 +360,8 @@ class Producer {
         }
         ++lock_count_;
         // Sleep until the consumer publishes ANY progress on read (the
-        // lost-wakeup guard lives inside the seam: cursor recheck under the
-        // robust lock on Linux; value-atomic kernel wait on macOS).
+        // lost-wakeup guard lives inside the seam: the kernel compares the
+        // cursor with r_seen atomically with going to sleep).
         park_wait_cursor(&h_->read, r_seen, &h_->park.lock, &h_->park.not_full,
                          detail::kParkTimeoutNs);
         h_->producer_waiting.store(0, std::memory_order_relaxed);
@@ -385,6 +410,15 @@ class Producer {
                 *off = 0;
                 *wrap = true;
                 return true;
+            }
+            // Empty, yet no run is long enough: only a rewind can help (see
+            // EMPTY REWIND above). Still "would block" for now; the space
+            // appears once the consumer's next read attempt takes the handoff.
+            // w != 0 here, because at 0 the tail is the whole ring.
+            if (r == w && n <= cap_) {
+                h_->watermark.store(w, std::memory_order_relaxed);
+                h_->write.store(0, std::memory_order_release);
+                wake_consumer_if_waiting();
             }
             return false;
         }
@@ -537,9 +571,9 @@ class Consumer {
             // actually consumes the message. Nothing is lost by deferring it,
             // because the handoff publishes only that the high region is free,
             // and peek frees nothing.
-            // (A wrapped state always has w > 0: the wrap commit publishes a
-            // whole frame at offset 0. So [0, w) is a non-empty committed run
-            // and this is never the empty case.)
+            // w == 0 is the producer's EMPTY REWIND (contract above): nothing
+            // is committed at offset 0 yet.
+            if (w == 0) return kErrWouldBlock;
             return peek_at(0, w, len_out);
         }
         // Linear: committed data is [r, w), and pos <= w always (a borrowed
@@ -563,6 +597,10 @@ class Consumer {
             if (prc != kOk) return prc;
         }
     }
+
+    // Forget the active borrow without consuming the message, which stays at
+    // the head of the queue. Process-local: no cursor moves.
+    void abandon() { borrowed_ = borrowed_len_ = 0; }
 
     // C1: publish that the borrowed message's bytes are free to reuse.
     void release() {
