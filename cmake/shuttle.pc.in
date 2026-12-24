@@ -1,4 +1,4 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=@SHUTTLE_PC_PREFIX@
 exec_prefix=${prefix}
 libdir=@SHUTTLE_PC_LIBDIR@
 includedir=@SHUTTLE_PC_INCLUDEDIR@

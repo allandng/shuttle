@@ -9,10 +9,9 @@
 //
 //   2. The DEVICE GLUE, guarded by #ifdef SHUTTLE_WITH_CUDA (set by
 //      -DSHUTTLE_CUDA=ON). It includes <cuda_runtime.h> STRICTLY inside the
-//      guard and calls the four cudaIpc* entry points. It is compile-only: it
-//      has never run, and the environment this was written in has no GPU and no
-//      CUDA toolkit. CI compiles it against a stub header to prove it is
-//      well-formed; that is all it proves. See docs/CUDA_DESIGN.md.
+//      guard and calls the four cudaIpc* entry points. It has
+//      never run on a GPU. tests/cuda_glue_test.cpp runs it against a fake
+//      runtime, which proves the bookkeeping here and nothing about CUDA. See docs/CUDA_DESIGN.md.
 //
 // The codec fixes the wire format as explicit LITTLE-ENDIAN byte packing (see
 // the endianness note in the design doc): each scalar is written byte by byte,
@@ -142,11 +141,11 @@ int shuttle_cuda_desc_unpack(const void* buf, size_t buflen,
 }  // extern "C"
 
 // ===========================================================================
-//  DEVICE GLUE — compile-guarded, compile-only, NEVER RUN.
+//  DEVICE GLUE — compile-guarded, NEVER RUN ON A GPU.
 //
-//  This block is excluded from every build in this repository's test matrix
-//  except a compile-only CI check against a stub cuda_runtime.h. It has no GPU
-//  coverage of any kind. Treat every line below as UNPROVEN.
+//  Only tests/cuda_glue_test.cpp builds this block, against a fake
+//  cuda_runtime.h. It has no GPU coverage of any kind: treat every assumption
+//  about CUDA below as UNPROVEN.
 // ===========================================================================
 #ifdef SHUTTLE_WITH_CUDA
 

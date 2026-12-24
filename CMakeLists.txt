@@ -11,6 +11,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # shuttle is the top-level project.
 option(SHUTTLE_BUILD_TESTS "Build shuttle tests, bench, and tools" ${PROJECT_IS_TOP_LEVEL})
 option(SHUTTLE_INSTALL "Generate shuttle install and packaging rules" ${PROJECT_IS_TOP_LEVEL})
+# The examples are C, so building them enables the C language (in examples/
+# only). Following SHUTTLE_BUILD_TESTS keeps library-only and vendored builds
+# CXX-only.
+option(SHUTTLE_BUILD_EXAMPLES "Build the C examples (POSIX only)" ${SHUTTLE_BUILD_TESTS})
+option(SHUTTLE_WERROR "Treat compiler warnings as errors" OFF)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug)
@@ -42,7 +47,50 @@ else()
   add_compile_options(-Wall -Wextra -g)
 endif()
 
+# Set before the first target so it covers every one of them, shuttle_c
+# included. A normal variable: it reaches this directory and below, never a
+# project that vendors shuttle.
+if(SHUTTLE_WERROR)
+  set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+endif()
+
 find_package(Threads REQUIRED)
+
+if(SHUTTLE_BUILD_TESTS)
+  enable_testing()
+endif()
+
+# shuttle_add_test(<test-name> TIMEOUT <seconds>
+#                  SOURCES <file>... [LIBS <lib>...] | TARGET <executable>
+#                  [ARGS <arg>...])
+#
+# The one way to register a test. With SOURCES it also builds the executable,
+# named after the test; with TARGET it runs one that already exists (a second
+# mode of another test's binary). TIMEOUT is mandatory: a lost wakeup shows up
+# as a hang, so a test without a timeout stalls the suite instead of failing.
+#
+# Whether the executable is sanitized depends on where the call sits relative
+# to link_libraries(shuttle_san) below, as for any other target.
+function(shuttle_add_test name)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "TARGET;TIMEOUT" "SOURCES;LIBS;ARGS")
+  if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR "shuttle_add_test(${name}): bad arguments: "
+                        "${arg_UNPARSED_ARGUMENTS} ${arg_KEYWORDS_MISSING_VALUES}")
+  endif()
+  if(NOT arg_TIMEOUT)
+    message(FATAL_ERROR "shuttle_add_test(${name}): TIMEOUT is required")
+  endif()
+  if(arg_SOURCES AND NOT arg_TARGET)
+    set(arg_TARGET ${name})
+    add_executable(${name} ${arg_SOURCES})
+    target_link_libraries(${name} PRIVATE ${arg_LIBS})
+  elseif(arg_SOURCES OR arg_LIBS OR NOT arg_TARGET)
+    message(FATAL_ERROR "shuttle_add_test(${name}): pass either SOURCES (and "
+                        "optionally LIBS) or TARGET")
+  endif()
+  add_test(NAME ${name} COMMAND ${arg_TARGET} ${arg_ARGS})
+  set_tests_properties(${name} PROPERTIES TIMEOUT ${arg_TIMEOUT})
+endfunction()
 
 # WaitOnAddress / WakeByAddressAll (the Windows park/wake seam) live in
 # Synchronization.lib. Linked into the two libraries so anything instantiating
@@ -54,11 +102,10 @@ else()
 endif()
 
 # C ABI shared library (Phase 6): deliberately UNsanitized — it is dlopen'd
-# by foreign runtimes (python3, future Rust test bins) that lack the
-# sanitizer runtime. The header-only core logic it embeds is sanitizer-
-# verified through every other target in this file. Defined BEFORE the
-# link_libraries(shuttle_san) directive below, which sanitizes everything
-# that follows.
+# by foreign runtimes (python3, the Rust test bins) that lack the sanitizer
+# runtime. The code it embeds is sanitizer-verified through other targets.
+# Must stay ABOVE the link_libraries(shuttle_san) directive below, which
+# sanitizes everything that follows.
 add_library(shuttle_c SHARED src/shuttle_c.cpp src/shuttle.cpp)
 add_library(shuttle::c ALIAS shuttle_c)
 target_include_directories(shuttle_c PUBLIC
@@ -72,32 +119,21 @@ set_target_properties(shuttle_c PROPERTIES
     SOVERSION 1
     EXPORT_NAME c)  # so find_package() and add_subdirectory() agree on shuttle::c
 
-# The bench and the two -O2 perf tests below stay in this pre-sanitizer region
-# (see the shuttle_c note above): they must NOT be instrumented, so they are
-# guarded by SHUTTLE_BUILD_TESTS *here* rather than moved down. They are also
-# process-based (posix_spawn) and latency/CPU measurements, so they are
-# POSIX-only — the experimental Windows CI job builds neither (NOT WIN32).
+# Measurement binaries: also pre-sanitizer, and -O2 whatever the build type,
+# because instrumentation or -O0 would distort the very latency and CPU figures
+# they assert. They spawn processes, hence POSIX-only. Registered as tests with
+# the rest of the suite below.
 if(SHUTTLE_BUILD_TESTS AND NOT WIN32)
-  # Benchmark binary (Phase 7): also UNsanitized — instrumentation overhead
-  # would invalidate the transport-ratio comparison (NFR-P1). Compiled -O2
-  # regardless of the default Debug build type, for the same reason.
-  add_executable(shuttle_bench bench/bench_main.cpp src/shuttle.cpp)
-  target_include_directories(shuttle_bench PRIVATE include)
-  target_compile_options(shuttle_bench PRIVATE -O2)
-  target_link_libraries(shuttle_bench PRIVATE Threads::Threads)
+  function(shuttle_add_perf_executable name source)
+    add_executable(${name} ${source} src/shuttle.cpp)
+    target_include_directories(${name} PRIVATE include)
+    target_compile_options(${name} PRIVATE -O2)
+    target_link_libraries(${name} PRIVATE Threads::Threads)
+  endfunction()
 
-  # G7.2 CPU-accounting proof: also unsanitized + -O2 (instrumentation would
-  # distort the copy-CPU comparison).
-  add_executable(shuttle_nocopy_cpu_test tests/nocopy_cpu_test.cpp src/shuttle.cpp)
-  target_include_directories(shuttle_nocopy_cpu_test PRIVATE include)
-  target_compile_options(shuttle_nocopy_cpu_test PRIVATE -O2)
-  target_link_libraries(shuttle_nocopy_cpu_test PRIVATE Threads::Threads)
-
-  # G7.3 wake-under-load latency: unsanitized + -O2 (latency measurement).
-  add_executable(shuttle_wake_under_load_test tests/wake_under_load_test.cpp src/shuttle.cpp)
-  target_include_directories(shuttle_wake_under_load_test PRIVATE include)
-  target_compile_options(shuttle_wake_under_load_test PRIVATE -O2)
-  target_link_libraries(shuttle_wake_under_load_test PRIVATE Threads::Threads)
+  shuttle_add_perf_executable(shuttle_bench bench/bench_main.cpp)
+  shuttle_add_perf_executable(shuttle_nocopy_cpu_test tests/nocopy_cpu_test.cpp)
+  shuttle_add_perf_executable(shuttle_wake_under_load_test tests/wake_under_load_test.cpp)
 endif()
 
 link_libraries(shuttle_san)  # every target below is sanitizer-instrumented
@@ -108,96 +144,79 @@ add_library(shuttle::core ALIAS shuttle_core)
 target_include_directories(shuttle_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-# The core uses pthreads (robust mutexes, futex-backed parking) directly, so the
+# The core uses pthreads (robust mutexes and condvars in the header) directly, so the
 # exported static target carries its own Threads dependency: linking shuttle::core
 # alone must be enough to get -pthread.
 target_link_libraries(shuttle_core PUBLIC Threads::Threads ${SHUTTLE_WIN_SYNC})
 set_target_properties(shuttle_core PROPERTIES EXPORT_NAME core)
 
-# Everything from here to the matching endif() is test/tool-only. The body is
-# left unindented so this guard stays a pure wrapper in the diff.
-#
-# NOT WIN32: the full gate suite is POSIX-only. Almost every test here either
-# spawns processes (posix_spawn — the crash-recovery and FFI gates), drives the
-# robust-mutex / EOWNERDEAD path that does not exist on Windows, or links a
-# fork-based harness. None of that ports, and none of it is in scope for the
-# experimental Windows backend (compile + process-free smoke only — see the
-# WIN32 block after this one, and docs/ROADMAP.md). The POSIX path is unchanged:
-# on any non-Windows host this guard is always true.
+# --- test suite (POSIX) -------------------------------------------------------
+# Almost every test here spawns processes (posix_spawn: the crash-recovery and
+# FFI gates) or drives the robust-mutex / EOWNERDEAD path, neither of which
+# exists on Windows; the WIN32 block after this one holds what does port.
+# shuttle_core brings Threads::Threads along as a PUBLIC dependency.
 if(SHUTTLE_BUILD_TESTS AND NOT WIN32)
 
-add_executable(shuttle_tests tests/test_main.cpp)
-target_link_libraries(shuttle_tests PRIVATE shuttle_core)
+add_executable(shuttle_inspect tools/inspect.cpp)
+target_link_libraries(shuttle_inspect PRIVATE shuttle_core)
 
-add_executable(shuttle_shm_smoke tests/shm_smoke.cpp)
-target_link_libraries(shuttle_shm_smoke PRIVATE shuttle_core)
+shuttle_add_test(shuttle_tests TIMEOUT 60
+                 SOURCES tests/test_main.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_shm_smoke TIMEOUT 60
+                 SOURCES tests/shm_smoke.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_pshared_smoke TIMEOUT 60
+                 SOURCES tests/pshared_smoke.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_lifecycle_test TIMEOUT 60
+                 SOURCES tests/lifecycle_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_capacity_test TIMEOUT 60
+                 SOURCES tests/capacity_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_leak_test TIMEOUT 60
+                 SOURCES tests/leak_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_bipbuffer_test TIMEOUT 60
+                 SOURCES tests/bipbuffer_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_bipbuffer_edge_test TIMEOUT 60
+                 SOURCES tests/bipbuffer_edge_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_bipbuffer_oversize_test TIMEOUT 60
+                 SOURCES tests/bipbuffer_oversize_test.cpp LIBS shuttle_core)
 
-add_executable(shuttle_pshared_smoke tests/pshared_smoke.cpp)
-target_link_libraries(shuttle_pshared_smoke PRIVATE shuttle_core Threads::Threads)
+shuttle_add_test(shuttle_spsc_stress_test TIMEOUT 300
+                 SOURCES tests/spsc_stress_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_spsc_threads_test TARGET shuttle_spsc_stress_test ARGS threads TIMEOUT 300)
+shuttle_add_test(shuttle_spsc_asym_test TIMEOUT 300
+                 SOURCES tests/spsc_asym_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_spsc_wrap_test TIMEOUT 300
+                 SOURCES tests/spsc_wrap_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_spsc_wrap_threads_test TARGET shuttle_spsc_wrap_test ARGS threads TIMEOUT 300)
+shuttle_add_test(shuttle_park_idle_test TIMEOUT 300
+                 SOURCES tests/park_idle_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_trickle_test TIMEOUT 300
+                 SOURCES tests/trickle_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_park_latency_test TIMEOUT 300
+                 SOURCES tests/park_latency_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_park_hotpath_test TARGET shuttle_park_latency_test ARGS hotpath TIMEOUT 300)
+shuttle_add_test(shuttle_crash_heartbeat_test TIMEOUT 300
+                 SOURCES tests/crash_heartbeat_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_robust_mutex_test TIMEOUT 300
+                 SOURCES tests/robust_mutex_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_crash_leak_test TIMEOUT 300
+                 SOURCES tests/crash_leak_test.cpp LIBS shuttle_core)
+shuttle_add_test(shuttle_crash_mutex_test TIMEOUT 300
+                 SOURCES tests/crash_mutex_test.cpp LIBS shuttle_core)
 
-add_executable(shuttle_lifecycle_test tests/lifecycle_test.cpp)
-target_link_libraries(shuttle_lifecycle_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_capacity_test tests/capacity_test.cpp)
-target_link_libraries(shuttle_capacity_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_leak_test tests/leak_test.cpp)
-target_link_libraries(shuttle_leak_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_bipbuffer_test tests/bipbuffer_test.cpp)
-target_link_libraries(shuttle_bipbuffer_test PRIVATE shuttle_core)
-
-add_executable(shuttle_bipbuffer_edge_test tests/bipbuffer_edge_test.cpp)
-target_link_libraries(shuttle_bipbuffer_edge_test PRIVATE shuttle_core)
-
-add_executable(shuttle_bipbuffer_oversize_test tests/bipbuffer_oversize_test.cpp)
-target_link_libraries(shuttle_bipbuffer_oversize_test PRIVATE shuttle_core)
-
-add_executable(shuttle_spsc_stress_test tests/spsc_stress_test.cpp)
-target_link_libraries(shuttle_spsc_stress_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_spsc_asym_test tests/spsc_asym_test.cpp)
-target_link_libraries(shuttle_spsc_asym_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_spsc_wrap_test tests/spsc_wrap_test.cpp)
-target_link_libraries(shuttle_spsc_wrap_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_park_idle_test tests/park_idle_test.cpp)
-target_link_libraries(shuttle_park_idle_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_trickle_test tests/trickle_test.cpp)
-target_link_libraries(shuttle_trickle_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_park_latency_test tests/park_latency_test.cpp)
-target_link_libraries(shuttle_park_latency_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_crash_heartbeat_test tests/crash_heartbeat_test.cpp)
-target_link_libraries(shuttle_crash_heartbeat_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_robust_mutex_test tests/robust_mutex_test.cpp)
-target_link_libraries(shuttle_robust_mutex_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_crash_leak_test tests/crash_leak_test.cpp)
-target_link_libraries(shuttle_crash_leak_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_crash_mutex_test tests/crash_mutex_test.cpp)
-target_link_libraries(shuttle_crash_mutex_test PRIVATE shuttle_core Threads::Threads)
-
-add_executable(shuttle_cabi_python_test tests/cabi_python_test.cpp)
-target_link_libraries(shuttle_cabi_python_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+# C ABI, driven from C++, Python and Rust through the shared library.
+shuttle_add_test(shuttle_cabi_python_test TIMEOUT 300
+                 SOURCES tests/cabi_python_test.cpp LIBS shuttle_c shuttle_core)
 target_compile_definitions(shuttle_cabi_python_test PRIVATE
     SHUTTLE_C_LIB="$<TARGET_FILE:shuttle_c>"
     PY_CONSUMER="${CMAKE_CURRENT_SOURCE_DIR}/tests/ffi/py_consumer.py")
-
-add_executable(shuttle_cabi_rust_test tests/cabi_rust_test.cpp)
-target_link_libraries(shuttle_cabi_rust_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+shuttle_add_test(shuttle_cabi_rust_test TIMEOUT 300
+                 SOURCES tests/cabi_rust_test.cpp LIBS shuttle_c shuttle_core)
 target_compile_definitions(shuttle_cabi_rust_test PRIVATE
     SHUTTLE_C_LIBDIR="$<TARGET_FILE_DIR:shuttle_c>"
     RUST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/ffi/rust"
     RUST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-
-add_executable(shuttle_cabi_errors_test tests/cabi_errors_test.cpp)
-target_link_libraries(shuttle_cabi_errors_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+shuttle_add_test(shuttle_cabi_errors_test TIMEOUT 300
+                 SOURCES tests/cabi_errors_test.cpp LIBS shuttle_c shuttle_core)
 target_compile_definitions(shuttle_cabi_errors_test PRIVATE
     SHUTTLE_C_LIB="$<TARGET_FILE:shuttle_c>"
     SHUTTLE_C_LIBDIR="$<TARGET_FILE_DIR:shuttle_c>"
@@ -205,141 +224,69 @@ target_compile_definitions(shuttle_cabi_errors_test PRIVATE
     RUST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/ffi/rust"
     RUST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 
-# G6.4: sanitizer coverage for the C ABI translation unit ITSELF. The three
-# gates above drive src/shuttle_c.cpp through the UNsanitized shuttle_c dylib
-# (deliberately so — see its note near the top of this file), which leaves that
-# one translation unit's handle bookkeeping, borrow caching, stats plumbing and
-# error translation invisible to ASan and TSan. This target therefore does NOT
-# link shuttle_c: it COMPILES src/shuttle_c.cpp into the test executable, below
-# link_libraries(shuttle_san), so the ABI code inherits the tree's sanitizer.
-# src/shuttle.cpp still comes from shuttle_core (also sanitized), so nothing is
-# compiled twice into this binary. Correctness gate, not perf: it runs both ends
-# of a real channel on threads in ONE process, which is the only configuration
-# TSan can see across.
-add_executable(shuttle_cabi_threads_test tests/cabi_threads_test.cpp src/shuttle_c.cpp)
-target_link_libraries(shuttle_cabi_threads_test PRIVATE shuttle_core Threads::Threads)
+# G6.4: sanitizer coverage for the C ABI translation unit ITSELF, which the
+# tests above only reach through the unsanitized shuttle_c. So this one does NOT
+# link shuttle_c: it compiles src/shuttle_c.cpp into the executable, below
+# link_libraries(shuttle_san). Both channel ends run on threads in one process,
+# the only configuration TSan can see across.
+shuttle_add_test(shuttle_cabi_threads_test TIMEOUT 300
+                 SOURCES tests/cabi_threads_test.cpp src/shuttle_c.cpp LIBS shuttle_core)
 
-add_executable(shuttle_hugepage_test tests/hugepage_test.cpp)
-target_link_libraries(shuttle_hugepage_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+shuttle_add_test(shuttle_hugepage_test TIMEOUT 300
+                 SOURCES tests/hugepage_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_hugetlb_test TIMEOUT 300
+                 SOURCES tests/hugetlb_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_stats_test TIMEOUT 300
+                 SOURCES tests/stats_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_drop_policy_test TIMEOUT 300
+                 SOURCES tests/drop_policy_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_aligned_spans_test TIMEOUT 300
+                 SOURCES tests/aligned_spans_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_filebacked_test TIMEOUT 300
+                 SOURCES tests/filebacked_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_peek_prefetch_test TIMEOUT 300
+                 SOURCES tests/peek_prefetch_test.cpp LIBS shuttle_c shuttle_core)
 
-add_executable(shuttle_hugetlb_test tests/hugetlb_test.cpp)
-target_link_libraries(shuttle_hugetlb_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+shuttle_add_test(shuttle_empty_rewind_test TIMEOUT 60
+                 SOURCES tests/empty_rewind_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_open_race_test TIMEOUT 60
+                 SOURCES tests/open_race_test.cpp LIBS shuttle_c shuttle_core)
+shuttle_add_test(shuttle_park_kill_test TIMEOUT 120
+                 SOURCES tests/park_kill_test.cpp LIBS shuttle_c shuttle_core)
+# Compiles the C ABI in, rather than linking the uninstrumented shuttle_c, so
+# that ThreadSanitizer sees the timer-thread keepalive case.
+shuttle_add_test(shuttle_handle_state_test TIMEOUT 60
+                 SOURCES tests/handle_state_test.cpp src/shuttle_c.cpp
+                 LIBS shuttle_core)
 
-add_executable(shuttle_stats_test tests/stats_test.cpp)
-target_link_libraries(shuttle_stats_test PRIVATE shuttle_c shuttle_core Threads::Threads)
+# The measurement binaries defined above link_libraries(shuttle_san).
+shuttle_add_test(shuttle_bench_g71 TARGET shuttle_bench TIMEOUT 300)
+shuttle_add_test(shuttle_nocopy_cpu_test TARGET shuttle_nocopy_cpu_test TIMEOUT 300)
+shuttle_add_test(shuttle_wake_under_load_test TARGET shuttle_wake_under_load_test TIMEOUT 300)
 
-add_executable(shuttle_drop_policy_test tests/drop_policy_test.cpp)
-target_link_libraries(shuttle_drop_policy_test PRIVATE shuttle_c shuttle_core Threads::Threads)
-
-add_executable(shuttle_aligned_spans_test tests/aligned_spans_test.cpp)
-target_link_libraries(shuttle_aligned_spans_test PRIVATE shuttle_c shuttle_core Threads::Threads)
-
-add_executable(shuttle_filebacked_test tests/filebacked_test.cpp)
-target_link_libraries(shuttle_filebacked_test PRIVATE shuttle_c shuttle_core Threads::Threads)
-
-add_executable(shuttle_peek_prefetch_test tests/peek_prefetch_test.cpp)
-target_link_libraries(shuttle_peek_prefetch_test PRIVATE shuttle_c shuttle_core Threads::Threads)
-
-add_executable(shuttle_inspect tools/inspect.cpp)
-target_link_libraries(shuttle_inspect PRIVATE shuttle_core)
-
-enable_testing()
-add_test(NAME shuttle_tests COMMAND shuttle_tests)
-add_test(NAME shuttle_shm_smoke COMMAND shuttle_shm_smoke)
-add_test(NAME shuttle_pshared_smoke COMMAND shuttle_pshared_smoke)
-add_test(NAME shuttle_lifecycle_test COMMAND shuttle_lifecycle_test)
-add_test(NAME shuttle_capacity_test COMMAND shuttle_capacity_test)
-add_test(NAME shuttle_leak_test COMMAND shuttle_leak_test)
-add_test(NAME shuttle_bipbuffer_test COMMAND shuttle_bipbuffer_test)
-add_test(NAME shuttle_bipbuffer_edge_test COMMAND shuttle_bipbuffer_edge_test)
-add_test(NAME shuttle_bipbuffer_oversize_test COMMAND shuttle_bipbuffer_oversize_test)
-add_test(NAME shuttle_spsc_stress_test COMMAND shuttle_spsc_stress_test)
-add_test(NAME shuttle_spsc_threads_test COMMAND shuttle_spsc_stress_test threads)
-set_tests_properties(shuttle_tests shuttle_shm_smoke shuttle_pshared_smoke
-                     shuttle_lifecycle_test shuttle_capacity_test
-                     shuttle_leak_test shuttle_bipbuffer_test
-                     shuttle_bipbuffer_edge_test shuttle_bipbuffer_oversize_test
-                     PROPERTIES TIMEOUT 60)
-add_test(NAME shuttle_spsc_asym_test COMMAND shuttle_spsc_asym_test)
-add_test(NAME shuttle_spsc_wrap_test COMMAND shuttle_spsc_wrap_test)
-add_test(NAME shuttle_spsc_wrap_threads_test COMMAND shuttle_spsc_wrap_test threads)
-add_test(NAME shuttle_park_idle_test COMMAND shuttle_park_idle_test)
-add_test(NAME shuttle_trickle_test COMMAND shuttle_trickle_test)
-add_test(NAME shuttle_park_latency_test COMMAND shuttle_park_latency_test)
-add_test(NAME shuttle_park_hotpath_test COMMAND shuttle_park_latency_test hotpath)
-add_test(NAME shuttle_crash_heartbeat_test COMMAND shuttle_crash_heartbeat_test)
-add_test(NAME shuttle_robust_mutex_test COMMAND shuttle_robust_mutex_test)
-add_test(NAME shuttle_crash_leak_test COMMAND shuttle_crash_leak_test)
-add_test(NAME shuttle_crash_mutex_test COMMAND shuttle_crash_mutex_test)
-add_test(NAME shuttle_cabi_python_test COMMAND shuttle_cabi_python_test)
-add_test(NAME shuttle_cabi_rust_test COMMAND shuttle_cabi_rust_test)
-add_test(NAME shuttle_cabi_errors_test COMMAND shuttle_cabi_errors_test)
-add_test(NAME shuttle_cabi_threads_test COMMAND shuttle_cabi_threads_test)
-add_test(NAME shuttle_hugepage_test COMMAND shuttle_hugepage_test)
-add_test(NAME shuttle_hugetlb_test COMMAND shuttle_hugetlb_test)
-add_test(NAME shuttle_stats_test COMMAND shuttle_stats_test)
-add_test(NAME shuttle_drop_policy_test COMMAND shuttle_drop_policy_test)
-add_test(NAME shuttle_aligned_spans_test COMMAND shuttle_aligned_spans_test)
-add_test(NAME shuttle_filebacked_test COMMAND shuttle_filebacked_test)
-add_test(NAME shuttle_peek_prefetch_test COMMAND shuttle_peek_prefetch_test)
-add_test(NAME shuttle_bench_g71 COMMAND shuttle_bench)
-add_test(NAME shuttle_nocopy_cpu_test COMMAND shuttle_nocopy_cpu_test)
-add_test(NAME shuttle_wake_under_load_test COMMAND shuttle_wake_under_load_test)
-set_tests_properties(shuttle_spsc_stress_test shuttle_spsc_threads_test
-                     shuttle_spsc_asym_test shuttle_spsc_wrap_test
-                     shuttle_spsc_wrap_threads_test shuttle_park_idle_test
-                     shuttle_trickle_test shuttle_park_latency_test
-                     shuttle_park_hotpath_test shuttle_crash_heartbeat_test
-                     shuttle_robust_mutex_test shuttle_crash_leak_test
-                     shuttle_crash_mutex_test shuttle_cabi_python_test
-                     shuttle_cabi_rust_test shuttle_cabi_errors_test
-                     shuttle_cabi_threads_test
-                     shuttle_hugepage_test shuttle_hugetlb_test
-                     shuttle_stats_test shuttle_drop_policy_test
-                     shuttle_aligned_spans_test shuttle_filebacked_test
-                     shuttle_peek_prefetch_test
-                     shuttle_bench_g71 shuttle_nocopy_cpu_test
-                     shuttle_wake_under_load_test
-                     PROPERTIES TIMEOUT 300)
-
-endif()  # SHUTTLE_BUILD_TESTS
+endif()  # SHUTTLE_BUILD_TESTS AND NOT WIN32
 
 # --- Windows-buildable test subset (experimental WP8 backend) ----------------
-# The windows-latest CI job (see .github/workflows/ci.yml) exercises ONLY what a
-# Windows host can honestly run: the pure-logic BipBuffer property/edge tests
-# (no OS, no threads) and a new single-process threads-in-one-process smoke that
-# drives the real Win32 seam (named CreateFileMappingW section + WaitOnAddress
-# park/wake) end to end, plus a CreateProcess two-process echo. This is a
-# COMPILE + smoke gate, not parity: no crash-recovery, no robust-mutex, no
-# posix_spawn multi-process suite (all POSIX-only, above). The bipbuffer targets
-# link shuttle_core, which forces src/shuttle.cpp and the whole platform seam to
-# compile under MSVC — the point of the job. Nothing here builds off Windows.
+# A COMPILE + smoke gate, not parity: the pure-logic BipBuffer tests, plus a
+# smoke that drives the real Win32 seam (CreateFileMappingW named section +
+# WaitOnAddress park/wake) across threads and across two processes. The
+# bipbuffer targets link shuttle_core, which forces src/shuttle.cpp and the
+# whole platform seam through MSVC.
 if(SHUTTLE_BUILD_TESTS AND WIN32)
-  enable_testing()
-
-  add_executable(shuttle_bipbuffer_test tests/bipbuffer_test.cpp)
-  target_link_libraries(shuttle_bipbuffer_test PRIVATE shuttle_core)
-  add_test(NAME shuttle_bipbuffer_test COMMAND shuttle_bipbuffer_test)
-
-  add_executable(shuttle_bipbuffer_edge_test tests/bipbuffer_edge_test.cpp)
-  target_link_libraries(shuttle_bipbuffer_edge_test PRIVATE shuttle_core)
-  add_test(NAME shuttle_bipbuffer_edge_test COMMAND shuttle_bipbuffer_edge_test)
-
-  add_executable(shuttle_bipbuffer_oversize_test tests/bipbuffer_oversize_test.cpp)
-  target_link_libraries(shuttle_bipbuffer_oversize_test PRIVATE shuttle_core)
-  add_test(NAME shuttle_bipbuffer_oversize_test
-           COMMAND shuttle_bipbuffer_oversize_test)
-
-  # The real seam smoke: named section + WaitOnAddress, threads then processes.
-  add_executable(shuttle_windows_smoke tests/windows_smoke.cpp)
-  target_link_libraries(shuttle_windows_smoke
-                        PRIVATE shuttle_core Threads::Threads ${SHUTTLE_WIN_SYNC})
-  add_test(NAME shuttle_windows_smoke COMMAND shuttle_windows_smoke)
-
-  set_tests_properties(shuttle_bipbuffer_test shuttle_bipbuffer_edge_test
-                       shuttle_bipbuffer_oversize_test shuttle_windows_smoke
-                       PROPERTIES TIMEOUT 120)
+  shuttle_add_test(shuttle_bipbuffer_test TIMEOUT 120
+                   SOURCES tests/bipbuffer_test.cpp LIBS shuttle_core)
+  shuttle_add_test(shuttle_bipbuffer_edge_test TIMEOUT 120
+                   SOURCES tests/bipbuffer_edge_test.cpp LIBS shuttle_core)
+  shuttle_add_test(shuttle_bipbuffer_oversize_test TIMEOUT 120
+                   SOURCES tests/bipbuffer_oversize_test.cpp LIBS shuttle_core)
+  shuttle_add_test(shuttle_windows_smoke TIMEOUT 120
+                   SOURCES tests/windows_smoke.cpp LIBS shuttle_core)
 endif()  # SHUTTLE_BUILD_TESTS AND WIN32
+
+# --- examples ----------------------------------------------------------------
+if(SHUTTLE_BUILD_EXAMPLES AND NOT WIN32)
+  add_subdirectory(examples)
+endif()
 
 # --- install / packaging -----------------------------------------------------
 # Consumed three ways: find_package(shuttle CONFIG) for CMake projects,
@@ -402,19 +349,23 @@ if(SHUTTLE_INSTALL)
   else()
     set(SHUTTLE_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
   endif()
-  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/shuttle.pc.in
-                 ${CMAKE_CURRENT_BINARY_DIR}/shuttle.pc @ONLY)
+  # Filled in at install time: `cmake --install --prefix` can override the
+  # configured prefix, and shuttle.pc must name the one actually used.
+  install(CODE "
+    get_filename_component(SHUTTLE_PC_PREFIX \"\${CMAKE_INSTALL_PREFIX}\" ABSOLUTE)
+    set(PROJECT_VERSION [[${PROJECT_VERSION}]])
+    set(SHUTTLE_PC_LIBDIR [[${SHUTTLE_PC_LIBDIR}]])
+    set(SHUTTLE_PC_INCLUDEDIR [[${SHUTTLE_PC_INCLUDEDIR}]])
+    configure_file([[${CMAKE_CURRENT_SOURCE_DIR}/cmake/shuttle.pc.in]]
+                   [[${CMAKE_CURRENT_BINARY_DIR}/shuttle.pc]] @ONLY)")
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/shuttle.pc
           DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 endif()
 
 # --- libFuzzer harnesses (opt-in, clang-only) --------------------------------
-# Deliberately the last block in the file and self-contained: the fuzz targets
-# share no target with the test/bench/install machinery above, and nothing
-# above changes when this is OFF (the default). They do inherit the file-scope
-# link_libraries(shuttle_san) — harmless, because the guard below forces
-# SHUTTLE_SAN=off, which makes shuttle_san an INTERFACE target carrying no
-# flags at all.
+# Self-contained: shares no target with anything above, and changes nothing when
+# OFF. The targets do inherit link_libraries(shuttle_san), harmlessly: the guard
+# below forces SHUTTLE_SAN=off, so it carries no flags.
 option(SHUTTLE_FUZZ "Build libFuzzer harnesses (requires clang)" OFF)
 
 if(SHUTTLE_FUZZ)
@@ -428,14 +379,9 @@ if(SHUTTLE_FUZZ)
       "CC=clang CXX=clang++.")
   endif()
 
-  # The fuzz targets carry their OWN sanitizer flags (-fsanitize=fuzzer,
-  # address,undefined) and must not be crossed with the SHUTTLE_SAN machinery:
-  # SHUTTLE_SAN=tsan would try to link ThreadSanitizer and AddressSanitizer
-  # into one binary, which cannot work, and SHUTTLE_SAN=asan would leave two
-  # sources of truth for the same flags. An explicit error beats a documented
-  # constraint here because the failure mode of the tsan case is a linker
-  # error whose text points nowhere near this file. Fuzzing and the sanitizer
-  # test legs use separate build trees anyway.
+  # The fuzz targets carry their own sanitizer flags. Crossing them with
+  # SHUTTLE_SAN=tsan would fail as a linker error whose text points nowhere near
+  # this file, so refuse explicitly.
   if(NOT SHUTTLE_SAN STREQUAL "off")
     message(FATAL_ERROR
       "SHUTTLE_FUZZ=ON is incompatible with SHUTTLE_SAN=${SHUTTLE_SAN}: the "
@@ -467,39 +413,34 @@ if(SHUTTLE_FUZZ)
 endif()
 
 # --- experimental CUDA IPC interop (WP9) — opt-in, additive, self-contained --
-# EXPERIMENTAL and UNPROVEN. Like the fuzz block above, this is the last thing
-# in the file and shares no target with anything else: nothing above changes
-# when SHUTTLE_CUDA is OFF (the default). Two independent pieces:
+# EXPERIMENTAL, and unproven on a real GPU. Two independent pieces:
 #
-#   * The host-only descriptor CODEC TEST (shuttle_cuda_desc_test). Pure host
-#     code with NO CUDA dependency — the cudaIpc* handles are opaque bytes the
-#     codec never interprets — so it builds and runs EVERYWHERE, gated only by
-#     SHUTTLE_BUILD_TESTS like every other test. This is the ONLY part of the
-#     module proven anywhere. It compiles src/shuttle_cuda.cpp WITHOUT
-#     SHUTTLE_WITH_CUDA, so only the codec half is in the binary. It inherits
-#     the file-scope link_libraries(shuttle_san), so an -DSHUTTLE_SAN=asan build
-#     runs its fuzz-lite over-read checks under ASan.
+#   * shuttle_cuda_desc_test: the host-only descriptor codec. The cudaIpc*
+#     handles are opaque bytes to it, so it has no CUDA dependency and runs
+#     everywhere. Compiled WITHOUT SHUTTLE_WITH_CUDA, so only the codec half of
+#     src/shuttle_cuda.cpp is in the binary.
 #
-#   * The DEVICE-GLUE library (shuttle_cuda), built ONLY when SHUTTLE_CUDA=ON,
-#     which requires a CUDA toolkit and defines SHUTTLE_WITH_CUDA. This target
-#     is NEVER built in this repo's CI matrix — there is no GPU and no toolkit.
-#     A compile-only CI job (see .github/workflows/ci.yml) checks the glue
-#     source against a stub cuda_runtime.h instead; it proves the glue is
-#     well-formed, and NOTHING about real GPU behavior.
+#   * shuttle_cuda: the device glue, only with SHUTTLE_CUDA=ON and a CUDA
+#     toolkit. Never built by CI, which has no GPU and no toolkit. Its handle
+#     cache is tested by shuttle_cuda_glue_test against a fake cuda_runtime.h
+#     (tests/fake_cuda), which says NOTHING about real GPU behavior.
 option(SHUTTLE_CUDA "Build the experimental CUDA IPC glue (requires CUDA toolkit)" OFF)
 
 if(SHUTTLE_BUILD_TESTS)
-  add_executable(shuttle_cuda_desc_test tests/cuda_desc_test.cpp src/shuttle_cuda.cpp)
+  shuttle_add_test(shuttle_cuda_desc_test TIMEOUT 60
+                   SOURCES tests/cuda_desc_test.cpp src/shuttle_cuda.cpp)
   target_include_directories(shuttle_cuda_desc_test PRIVATE include)
-  add_test(NAME shuttle_cuda_desc_test COMMAND shuttle_cuda_desc_test)
-  set_tests_properties(shuttle_cuda_desc_test PROPERTIES TIMEOUT 60)
+  if(NOT WIN32)
+    shuttle_add_test(shuttle_cuda_glue_test TIMEOUT 60
+                     SOURCES tests/cuda_glue_test.cpp src/shuttle_cuda.cpp)
+    target_include_directories(shuttle_cuda_glue_test PRIVATE include tests/fake_cuda)
+    target_compile_definitions(shuttle_cuda_glue_test PRIVATE SHUTTLE_WITH_CUDA)
+  endif()
 endif()
 
 if(SHUTTLE_CUDA)
-  # CUDAToolkit gives us CUDA::cudart without enabling the CUDA LANGUAGE: the
-  # glue is plain C++ that #includes <cuda_runtime.h> and links the runtime, so
-  # no .cu compilation and no nvcc are involved. This path is not exercised by
-  # CI (see the note above); it exists for a developer who actually has a GPU.
+  # CUDA::cudart without enabling the CUDA LANGUAGE: the glue is plain C++ that
+  # includes <cuda_runtime.h>, so no nvcc is involved.
   find_package(CUDAToolkit REQUIRED)
   add_library(shuttle_cuda STATIC src/shuttle_cuda.cpp)
   add_library(shuttle::cuda ALIAS shuttle_cuda)
