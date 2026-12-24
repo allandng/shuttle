@@ -7,7 +7,7 @@
 //   b. the producer is killed while parked on a full ring; the consumer
 //      survives.
 //
-// Up to v1.4.0 Linux parked on a process-shared condvar. glibc keeps counting a
+// Before v1.4.0 Linux parked on a process-shared condvar. glibc keeps counting a
 // waiter that died inside pthread_cond_timedwait, so after a kill or two the
 // survivor's pthread_cond_signal blocked forever, inside a NONBLOCK write as
 // readily as a blocking one. No heartbeat verdict could end that, because the

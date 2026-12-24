@@ -818,7 +818,7 @@ inline size_t page_size() noexcept {
 
 // --- the header's mutex and condvars ----------------------------------------
 // The library initializes these and never waits on them (see park_wait_cursor).
-// They stay because the header layout is frozen and Linux builds up to v1.4.0
+// They stay because the header layout is frozen and Linux builds before v1.4.0
 // park on them, so a segment must still carry working ones. Everything from here
 // to park_mutex_unlock serves that and the tests that exercise it.
 
@@ -974,14 +974,14 @@ inline int park_mutex_unlock(ParkMutex* m) noexcept {
 // on glibc a condvar is itself stateful: a waiter SIGKILLed inside
 // pthread_cond_timedwait stays counted in its group forever, and a later
 // pthread_cond_signal then blocks, with no timeout, waiting for it to leave.
-// PTHREAD_MUTEX_ROBUST does not cover that; there is no robust condvar. Up to
+// PTHREAD_MUTEX_ROBUST does not cover that; there is no robust condvar. Before
 // v1.4.0 Linux parked that way, and a peer killed while parked and then
 // replaced could hang the survivor for good (tests/park_kill_test.cpp).
 // Waiting on the cursor's address holds NOTHING: the kernel forgets a dead
 // waiter, and the value comparison is atomic with the sleep (no lost wakeup).
 //
 // `mu` and `cv` are therefore unused. The header still carries and initializes
-// them: the layout is frozen, and a v1.4.0 peer on Linux still parks on them.
+// them: the layout is frozen, and an older peer on Linux still parks on them.
 // Such a mixed pair never gets a direct wake, so it runs on the timeout below.
 //
 // Every path is bounded (A3): callers re-evaluate predicates and peer

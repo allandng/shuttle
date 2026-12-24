@@ -114,8 +114,8 @@ fit neither in `[x, capacity)` nor in `[0, x)`. Reading more would not help,
 because there is nothing left to read. In that case the producer publishes a wrap
 that carries no data: `watermark = x`, then `write = 0`. The consumer's next read
 attempt does the normal handoff, `read` becomes 0, and the whole ring is free.
-`shuttle_peek_next` is read-only and does not complete this step. Release 1.4.0
-and earlier had no rewind, and both sides could block forever in this state.
+`shuttle_peek_next` is read-only and does not complete this step. Versions
+before 1.4.0 had no rewind, and both sides could block forever in this state.
 
 **Sizing.** A channel is refused at creation unless its capacity can hold one
 frame of the largest payload (`max_payload + 8` bytes by default). With that
@@ -209,7 +209,7 @@ the peer's cursor and holds no lock, so there is nothing to repair:
 | macOS | `os_sync_wait_on_address` (14.4+) |
 | Windows (experimental) | `WaitOnAddress`; not covered by crash tests |
 
-Up to 1.4.0, Linux used the process-shared mutex and condition variables in the
+Before 1.4.0, Linux used the process-shared mutex and condition variables in the
 header. The mutex was robust, so a peer dying with the lock held was recoverable.
 Condition variables have no robust form. In glibc, a waiter killed inside
 `pthread_cond_timedwait` stays counted, and a later `pthread_cond_signal` can wait
@@ -218,7 +218,7 @@ therefore hang its producer, even in a non-blocking write.
 `tests/park_kill_test.cpp` repeats that kill for both sides.
 
 The header still holds and initializes those objects, because the layout is frozen
-and a 1.4.0 process on the other end still uses them. A pair with one old and one
+and an older process on the other end still uses them. A pair with one old and one
 new library works, but wakes only on the 100 ms timeout.
 
 **Laptops that sleep.** On Linux and macOS, the clock behind the heartbeat limit
@@ -247,7 +247,7 @@ Apple silicon, and is more than enough on x86.
     640  consumer_waiting
     768  producer_heartbeat
     896  consumer_heartbeat
-   1024  mutex and condition variables, used by 1.4.0 and older on Linux
+   1024  mutex and condition variables, used only by versions before 1.4.0, on Linux
    1280  version 1: data region starts here
          version 2: statistics counters, data region starts at 1536
 ```

@@ -149,13 +149,13 @@ free.
   a producer. Poll with `shuttle_acquire_read(..., SHUTTLE_NONBLOCK)` instead,
   or size the ring for two frames.
 
-**Mixed library versions.** The step above lives in the producer. In 1.4.0 and
-earlier an empty ring could refuse such a frame forever. Both sides then blocked
+**Mixed library versions.** The step above lives in the producer. Before
+1.4.0 an empty ring could refuse such a frame forever. Both sides then blocked
 with fresh heartbeats and no error.
 
-- A 1.4.0 or older *producer* still has that problem, whatever the consumer
+- A *producer* older than 1.4.0 still has that problem, whatever the consumer
   runs. Size the ring for two frames.
-- A 1.4.0 or older *consumer* reads correctly from a newer producer. Its
+- A *consumer* older than 1.4.0 reads correctly from a newer producer. Its
   `shuttle_peek_next` can return `CORRUPT` between the producer's step and the
   consumer's next read. The channel is not damaged.
 
@@ -330,7 +330,7 @@ The call waits up to 5 s in total for the creator to finish, then checks magic,
 version and header geometry before using any other field. Two states count as
 "not finished yet": an object that still has zero length, which is the moment
 between the creator making it and sizing it, and a header whose readiness word
-is not set. In 1.4.0 and earlier a zero-length object was reported as `CORRUPT`
+is not set. Before 1.4.0 a zero-length object was reported as `CORRUPT`
 at once, so an opener racing the creator could fail.
 
 Blocks for at most those 5 s.
