@@ -14,6 +14,40 @@ release and bumps `kVersion`.
 
 ### Fixed
 
+- **A killed and restarted peer could hang the survivor for good (Linux).** If a
+  process was killed while blocked in a read or write and then replaced, the
+  other side could block forever inside its next call, `SHUTTLE_NONBLOCK`
+  included, with no `PEER_DEAD`. Parking used a process-shared condition
+  variable, which glibc cannot recover from a dead waiter. It now uses a futex on
+  the cursor. The header layout is unchanged. When one side runs 1.4.0 or older,
+  blocked calls between the two wake on the 100 ms timeout instead of at once, so
+  upgrade both.
+- **Creating a channel larger than the free space now fails** with `SYS`. It used
+  to succeed and kill the process with `SIGBUS` once the ring filled up. Docker's
+  64 MB `/dev/shm` is the usual way to meet this.
+- **`shuttle_keepalive` before the first read or write did nothing**, so a peer
+  that was slow to start was declared dead. It now bumps both heartbeats until
+  the handle has a role. Calling it from a timer thread during the handle's first
+  operation is no longer a data race.
+- **`shuttle_read` with too small a buffer kept a hidden borrow.** The next
+  `shuttle_peek_next` then reported the wrong message, and `shuttle_release_read`
+  dropped one. It now leaves the handle as it was.
+- **A stopped or suspended process no longer declares its peer dead on waking.**
+  Only silence observed during a blocked call counts toward the 5 s.
+- **A segment whose cursors point outside the ring is refused** with `CORRUPT` on
+  open. It used to open and then crash.
+- **Running out of memory during create no longer leaves a segment behind.**
+- **Python:** slices and NumPy arrays of a payload no longer crash the process
+  when used after the channel closes. `close()` is safe while another thread is
+  in a call, Ctrl-C no longer loses a message, a failed `write()` releases its
+  `bytearray`, and names containing NUL are rejected. `read()` during a borrow
+  raises `InvalidArgs`. `LD_LIBRARY_PATH` is searched on systems without `ld`,
+  an unsuitable library is refused at load, and the source distribution builds.
+- **Python and Rust:** messages over 2 GiB can be read.
+- **Rust:** `keepalive()` works before the first message.
+- **`shuttle.pc` names the right directory** after `cmake --install --prefix`.
+- **The benchmark cleans up** its files and segment when it fails, and runs when
+  started through `PATH`.
 - **Silent deadlock when one frame is larger than half the ring.** An empty
   ring whose cursors rested mid-buffer could refuse a legal payload forever,
   because neither the tail nor the head held enough contiguous bytes. Both
@@ -32,6 +66,23 @@ release and bumps `kVersion`.
 - **CUDA module (experimental): `shuttle_cuda_close` could release the wrong
   allocation** when several were open. It now tracks the exact pointers
   `shuttle_cuda_open` returned.
+
+### Added
+
+- `shuttle_inspect --file <path>` shows file-backed and huge-page channels.
+- `examples/`: a producer and consumer in C, and the consumer in Python.
+- Python: `py.typed`, `pathlib` paths, and `unlink_file` and
+  `CREATE_FILE_BACKED` at the top level.
+- Rust: `Producer::commit_write`, and `Debug` for the guards.
+- `SHUTTLE_WERROR` and `SHUTTLE_BUILD_EXAMPLES` build options, and `make test`
+  and `make tsan`.
+- `docs/ARCHITECTURE.md` and `SECURITY.md`.
+
+### Changed
+
+- CI also builds with GCC and Clang with warnings as errors, and tests the
+  installed package and the Python package. A release now runs all of CI first
+  and checks that the tag matches the version in the source.
 
 ## [1.4.0] - 2026-08-17
 
@@ -374,9 +425,9 @@ silent, which is what keeps it minor.
   **0.04%** per 2 GB (was 0.22 ms / 0.03% before today). **The host was never
   quiet** for either session — Spotlight indexing held 79–97% of a core
   throughout and a 15-minute wait for an idle machine timed out — so these are
-  published as a **loaded-host floor**, equalled or beaten on a quiet host,
-  never worsened. Both passes, their caveats, and the bimodality investigation
-  are **E6** and **E7** in `docs/EXPERIMENTS.md`; E7 supersedes E6's
+  published as a **loaded-host floor**, not as a guarantee: a quieter
+  re-measurement later came out slightly slower (E7 addendum). Both passes,
+  their caveats, and the bimodality investigation are **E6** and **E7** in `docs/EXPERIMENTS.md`; E7 supersedes E6's
   quantization finding and its stream row.
 
 ## [1.1.0] - 2026-07-24
