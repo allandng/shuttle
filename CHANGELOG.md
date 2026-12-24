@@ -12,6 +12,20 @@ release and bumps `kVersion`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Silent deadlock when one frame is larger than half the ring.** An empty
+  ring whose cursors rested mid-buffer could refuse a legal payload forever,
+  because neither the tail nor the head held enough contiguous bytes. Both
+  sides then blocked with fresh heartbeats, so `PEER_DEAD` never fired. The
+  producer now rewinds an empty ring, and the consumer's next read or acquire
+  completes it. No layout or signature change. A consumer built before this
+  fix still reads correctly from a new producer, but its `shuttle_peek_next`
+  can report `CORRUPT` during the brief rewind window.
+- **`shuttle_open` could report `CORRUPT` for a healthy channel** when it raced
+  `create` between creating the segment and sizing it. A zero-length segment is
+  now waited on under the existing 5 s init deadline.
+
 ## [1.4.0] - 2026-08-17
 
 Everything since 1.1.0, in one release because none of it was tagged as it

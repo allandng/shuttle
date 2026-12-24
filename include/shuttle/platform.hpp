@@ -1000,6 +1000,7 @@ inline void park_wake_cursor(std::atomic<uint64_t>* cursor, ParkMutex* mu,
     os_sync_wake_by_address_any(static_cast<void*>(cursor), sizeof(uint64_t),
                                 OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 #else
+    (void)cursor;  // the condvar path signals the waiter, not the address
     // Signal under the lock so the waiter's recheck-then-wait is atomic
     // with respect to this signal (no lost wakeup).
     if (park_mutex_lock(mu) == 0) {

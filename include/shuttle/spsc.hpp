@@ -43,6 +43,20 @@
 //   or 0 (high region freed) — no torn intermediate state exists. The
 //   producer's space arithmetic is conservative under both values.
 //
+// EMPTY REWIND — keeps "any payload <= max_payload eventually goes through"
+//   true when one frame is larger than half the ring. An empty ring rests with
+//   read == write == x for some x > 0, and if neither the tail [x, cap) nor the
+//   head [0, x) holds n contiguous bytes, no amount of consuming frees more:
+//   without a rewind both sides would park forever with fresh heartbeats. The
+//   producer resolves it with a wrap commit that carries no data:
+//   watermark = x (relaxed), then write = 0 (release). That is P2's store pair
+//   from P2's single writer, and it lands in the ordinary wrapped state with
+//   read == watermark, so the consumer's next try_read performs the C2 handoff
+//   (read = 0) and wakes the producer, which then sees the whole ring free.
+//   Observing read == write is exact, not conservative: the consumer cannot
+//   move read past write, so an empty ring stays empty until this producer
+//   commits. This is the one wrapped state with write == 0.
+//
 // STATISTICS COUNTERS (opt-in, kVersionStats segments only) fit this same
 //   single-writer scheme and add NO ordering obligations. stat_msgs_written /
 //   stat_bytes_written / stat_msgs_dropped are written only by the producer,
@@ -386,6 +400,15 @@ class Producer {
                 *wrap = true;
                 return true;
             }
+            // Empty, yet no run is long enough: only a rewind can help (see
+            // EMPTY REWIND above). Still "would block" for now; the space
+            // appears once the consumer's next read attempt takes the handoff.
+            // w != 0 here, because at 0 the tail is the whole ring.
+            if (r == w && n <= cap_) {
+                h_->watermark.store(w, std::memory_order_relaxed);
+                h_->write.store(0, std::memory_order_release);
+                wake_consumer_if_waiting();
+            }
             return false;
         }
         // Wrapped: append in the low region, strictly keeping write < read.
@@ -537,9 +560,9 @@ class Consumer {
             // actually consumes the message. Nothing is lost by deferring it,
             // because the handoff publishes only that the high region is free,
             // and peek frees nothing.
-            // (A wrapped state always has w > 0: the wrap commit publishes a
-            // whole frame at offset 0. So [0, w) is a non-empty committed run
-            // and this is never the empty case.)
+            // w == 0 is the producer's EMPTY REWIND (contract above): nothing
+            // is committed at offset 0 yet.
+            if (w == 0) return kErrWouldBlock;
             return peek_at(0, w, len_out);
         }
         // Linear: committed data is [r, w), and pos <= w always (a borrowed

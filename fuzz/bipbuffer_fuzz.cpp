@@ -167,11 +167,29 @@ class Harness {
         const uint64_t n = t.u16() % (cap_ + 16);
         unsigned char* p = nullptr;
         const bool active_before = res_ptr_ != nullptr;
+        const uint64_t r_before = buf_.read_cursor();
         const uint64_t w_before = buf_.write_cursor();
         const uint64_t m_before = buf_.watermark_cursor();
         const bool ok = buf_.reserve(n, &p);
-        // A reservation never publishes anything: the cursors that decide what
-        // is readable must be untouched whether it succeeded or failed.
+        // A reservation never publishes data. The one cursor move it may make
+        // is the empty rewind: failed, buffer empty, n within capacity.
+        const bool rewound = !ok && pending_ == 0 && n != 0 && n <= cap_ &&
+                             !active_before && r_before == w_before &&
+                             w_before != 0;
+        if (rewound) {
+            FCHECK(buf_.write_cursor() == 0 &&
+                       buf_.watermark_cursor() == w_before,
+                   "stuck empty reserve did not rewind (n=%llu)\n",
+                   (unsigned long long)n);
+            // The guarantee itself: one read attempt later the block fits.
+            const unsigned char* rp = nullptr;
+            uint64_t rlen = 0;
+            FCHECK(!buf_.read_block(&rp, &rlen), "rewind invented data\n");
+            FCHECK(buf_.reserve(n, &p), "n=%llu still refused after rewind\n",
+                   (unsigned long long)n);
+            buf_.abort_reserve();
+            return;
+        }
         FCHECK(buf_.write_cursor() == w_before &&
                    buf_.watermark_cursor() == m_before,
                "reserve moved a published cursor (n=%llu, ok=%d)\n",

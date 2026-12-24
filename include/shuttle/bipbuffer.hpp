@@ -23,6 +23,13 @@
 // The A->B handoff is the consumer alone observing read == watermark while
 // write < read, then storing read = 0 — a single owned-variable update.
 //
+// Empty rewind: an EMPTY buffer can rest at read == write == x where neither
+// [x, cap) nor [0, x) holds the requested block (possible once a block exceeds
+// half the capacity). Nothing is left to consume, so waiting cannot help. The
+// producer sets watermark = x, write = 0 — a wrap that carries no data — and
+// the consumer's ordinary A->B handoff then moves read to 0, freeing the whole
+// buffer. reserve() still fails that one time.
+//
 // Early-wrap rule (App. B #6): a reservation that does not fit between
 // write and the physical end wraps WHOLE to offset 0; payloads never split.
 
@@ -108,7 +115,9 @@ class BipBuffer {
     // --- raw contiguous-block protocol (producer side) ---
 
     // Reserve n contiguous bytes. Fails (false) if no contiguous run of n
-    // bytes exists right now — never splits, never overwrites unread data.
+    // bytes exists right now — never splits, never overwrites unread data. On
+    // an empty buffer with n <= capacity, a failure is transient: the retry
+    // after the consumer's next read_block() succeeds.
     bool reserve(uint64_t n, unsigned char** ptr) {
         if (n == 0 || n > cap_ || reserve_active_) return false;
         if (write_ >= read_) {
@@ -119,6 +128,10 @@ class BipBuffer {
                 res_at_ = 0;  // early wrap: whole block to offset 0
                 res_wrap_ = true;
             } else {
+                if (read_ == write_) {  // empty rewind (see above)
+                    watermark_ = write_;
+                    write_ = 0;
+                }
                 return false;
             }
         } else {

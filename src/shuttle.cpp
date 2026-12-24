@@ -128,7 +128,16 @@ Channel* attach_segment(SegHandle seg, int* err) {
     // until the object is mapped, and a legitimately small v1 segment must not
     // be rejected just because the v2 header is bigger. The per-version
     // geometry check below is what enforces the actual size requirement.
-    const int64_t seg_len = seg_size(seg);
+    //
+    // Zero bytes is different: it is what a creator between creating the object
+    // and sizing it looks like, so give it the same deadlined wait as an
+    // unpublished init_state instead of calling a healthy channel corrupt.
+    const uint64_t deadline = monotonic_ns() + kInitWaitNs;
+    int64_t seg_len = seg_size(seg);
+    while (seg_len == 0 && monotonic_ns() <= deadline) {
+        sleep_us(1000);
+        seg_len = seg_size(seg);
+    }
     if (seg_len < static_cast<int64_t>(kDataOffsetV1)) {
         seg_close(seg);
         set_err(err, kErrCorrupt);
@@ -150,7 +159,6 @@ Channel* attach_segment(SegHandle seg, int* err) {
     // guard that keeps a STALE FILE (a file-backed segment left by a previous
     // boot, or any other file entirely) from hanging an opener forever: garbage
     // that never says kInitReady costs 5 s and then kErrInitTimeout.
-    const uint64_t deadline = monotonic_ns() + kInitWaitNs;
     while (h->init_state.load(std::memory_order_acquire) != kInitReady) {
         if (monotonic_ns() > deadline) {
             seg_unmap(base, map_len);
