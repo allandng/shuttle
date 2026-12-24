@@ -43,8 +43,8 @@ fn page_size() -> usize {
 }
 
 const CAPACITY: usize = 1 << 20;
-// Larger than read_owned's starting buffer (64 KiB), so the growth path is
-// actually exercised.
+// Larger than any default buffer, so read_owned is tested on a message whose
+// size the reader cannot know in advance.
 const MAX_PAYLOAD: usize = 1 << 17;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -161,8 +161,7 @@ fn empty_messages_roundtrip() {
 fn read_owned_grows_past_its_starting_buffer() {
     let mut p = Pair::new();
     // The opener cannot know max_payload — the ABI has no getter — so
-    // read_owned starts at 64 KiB and doubles on TooBig. That retry is safe
-    // because an oversized copy read leaves the message queued.
+    // read_owned takes the length from the message itself.
     let payload: Vec<u8> = (0..MAX_PAYLOAD).map(|i| (i % 251) as u8).collect();
     p.producer.write(&payload).expect("write");
     assert_eq!(p.consumer.read_owned().expect("read_owned"), payload);
@@ -778,4 +777,91 @@ fn peek_next_keeps_up_across_wraps() {
         assert_eq!(msg.peek_next().expect("peek"), None);
     }
     assert_eq!(p.consumer.peek_next().expect("peek"), None);
+}
+
+// --- regressions -------------------------------------------------------------
+
+#[test]
+fn a_failed_commit_does_not_wedge_the_producer() {
+    let mut p = Pair::new();
+    let res = p.producer.acquire_write(10).expect("acquire_write");
+    // `commit` consumes the reservation, so after an over-long length there was
+    // nothing left to retry with, and every later write failed for good.
+    assert_eq!(res.commit(11), Err(Error::InvalidArgs));
+    assert_eq!(p.producer.write(b"x"), Err(Error::InvalidArgs));
+
+    assert_eq!(p.producer.commit_write(11), Err(Error::InvalidArgs));
+    p.producer.commit_write(0).expect("commit_write");
+    p.producer.write(b"x").expect("write");
+    assert_eq!(p.consumer.read_owned().expect("read"), b"");
+    assert_eq!(p.consumer.read_owned().expect("read"), b"x");
+}
+
+#[test]
+fn an_abandoned_reservation_can_be_finished() {
+    let mut p = Pair::new();
+    {
+        let mut res = p.producer.acquire_write(10).expect("acquire_write");
+        res.as_mut_slice()[..4].copy_from_slice(b"data");
+    } // dropped, not committed: nothing is published, and it stays outstanding
+    assert_eq!(
+        p.producer.try_acquire_write(1).unwrap_err(),
+        Error::InvalidArgs
+    );
+    p.producer.commit_write(4).expect("commit_write");
+    assert_eq!(p.consumer.read_owned().expect("read"), b"data");
+    // With nothing outstanding there is nothing to commit.
+    assert_eq!(p.producer.commit_write(0), Err(Error::InvalidArgs));
+}
+
+#[test]
+fn a_forgotten_borrow_is_handed_out_again() {
+    let mut p = Pair::new();
+    p.producer.write(b"first").expect("write");
+    p.producer.write(b"second").expect("write");
+    std::mem::forget(p.consumer.acquire_read().expect("acquire_read"));
+    // Never released, so it is still the head of the queue — on either path.
+    assert_eq!(p.consumer.read_owned().expect("read"), b"first");
+    assert_eq!(p.consumer.read_owned().expect("read"), b"second");
+}
+
+#[test]
+fn keepalive_counts_before_the_first_message() {
+    let name = unique_name();
+    let mut producer = Channel::create(&name, CAPACITY, MAX_PAYLOAD)
+        .expect("create")
+        .into_producer();
+    let reader_name = name.clone();
+    let reader = std::thread::spawn(move || {
+        let mut consumer = Channel::open(&reader_name).expect("open").into_consumer();
+        consumer.read_owned()
+    });
+    // Longer than the 5 s after which a silent peer is declared dead. The
+    // heartbeat used to go nowhere until the first write bound the role.
+    for _ in 0..60 {
+        producer.keepalive();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    producer.write(b"finally").expect("write");
+    assert_eq!(reader.join().expect("join"), Ok(b"finally".to_vec()));
+    let _ = Channel::unlink(&name);
+}
+
+#[test]
+fn taking_a_role_reserves_and_sends_nothing() {
+    let mut p = Pair::with_flags(CreateFlags::STATS);
+    assert_eq!(p.consumer.peek_next(), Ok(None));
+    assert_eq!(p.producer.stats(), Ok(Stats::default()));
+    p.producer.write(b"x").expect("write");
+    assert_eq!(p.consumer.read_owned().expect("read"), b"x");
+}
+
+#[test]
+fn guards_are_debuggable() {
+    let mut p = Pair::new();
+    p.producer.write(b"abc").expect("write");
+    let res = p.producer.acquire_write(5).expect("acquire_write");
+    assert_eq!(format!("{:?}", res), "Reservation { len: 5, .. }");
+    let msg = p.consumer.acquire_read().expect("acquire_read");
+    assert_eq!(format!("{:?}", msg), "Borrowed { len: 3, .. }");
 }

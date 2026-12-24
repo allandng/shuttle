@@ -6,6 +6,9 @@ are turned into Python exceptions, so a caller can catch either the whole
 family (``ShuttleError``) or one specific failure (``NotFound``), and can always
 read the raw integer back off the exception as ``.code``.
 """
+from __future__ import annotations
+
+from typing import Dict, Optional, Type
 
 __all__ = [
     "OK",
@@ -80,16 +83,19 @@ class ShuttleError(Exception):
     never reached the ABI (``LibraryNotFoundError``).
     """
 
-    code = None
+    code: Optional[int] = None
 
-    def __init__(self, message=None, code=None, context=None):
+    def __init__(self, message: Optional[str] = None,
+                 code: Optional[int] = None,
+                 context: Optional[str] = None) -> None:
         if code is None:
             code = type(self).code
         self.code = code
         if message is None:
-            message = _MESSAGES.get(code, "unknown error")
+            message = "unknown error"
             if code is not None:
-                message = "{} (code {})".format(message, code)
+                message = "{} (code {})".format(
+                    _MESSAGES.get(code, message), code)
         if context:
             message = "{}: {}".format(context, message)
         super().__init__(message)
@@ -225,7 +231,7 @@ _MESSAGES = {
     ERR_NO_STATS: "segment has no statistics block",
 }
 
-_BY_CODE = {
+_BY_CODE: Dict[int, Type[ShuttleError]] = {
     ERR_INVALID_ARGS: InvalidArgs,
     ERR_NAME_TOO_LONG: NameTooLong,
     ERR_EXISTS: Exists,
@@ -244,7 +250,7 @@ _BY_CODE = {
 }
 
 
-def error_for_code(code, context=None):
+def error_for_code(code: int, context: Optional[str] = None) -> ShuttleError:
     """Build (do not raise) the exception for an ABI error code.
 
     An unrecognized code yields a plain ``ShuttleError`` carrying it, so a
@@ -254,7 +260,7 @@ def error_for_code(code, context=None):
     return cls(code=code, context=context)
 
 
-def check(rc, context=None):
+def check(rc: int, context: Optional[str] = None) -> int:
     """Return ``rc`` if it is not an error code, else raise.
 
     Used for every int-returning entry point. ``shuttle_read`` returns a

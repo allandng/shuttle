@@ -14,11 +14,15 @@ or a new constant, never a changed signature, so a library built at any of these
 levels links and runs. What the *constants* below gate is which segments a peer
 can attach to — see ``CREATE_STATS`` and ``CREATE_ALIGNED_SPANS``.
 """
+from __future__ import annotations
+
 import ctypes.util
 import os
+import sys
 import threading
+from typing import Any, Optional, Union
 
-import cffi
+import cffi  # type: ignore[import-untyped,unused-ignore]
 
 from .errors import LibraryNotFoundError
 
@@ -117,15 +121,25 @@ CREATE_FILE_BACKED = 0x20
 ABI_VERSION = 1
 
 _lock = threading.Lock()
-_default = None
+_default: Optional[Library] = None
+
+if sys.platform == "darwin":
+    _SEARCH_VAR = "DYLD_LIBRARY_PATH"
+    _FILE_NAMES = ("libshuttle_c.1.dylib", "libshuttle_c.dylib")
+else:
+    _SEARCH_VAR = "LD_LIBRARY_PATH"
+    _FILE_NAMES = ("libshuttle_c.so.1", "libshuttle_c.so")
 
 
-def resolve_library_path(path=None):
+def resolve_library_path(
+        path: Union[str, os.PathLike[str], None] = None) -> str:
     """Locate ``libshuttle_c`` in the documented order.
 
     1. ``path``, if given (an explicit path always wins);
     2. the ``SHUTTLE_C_LIB`` environment variable;
-    3. ``ctypes.util.find_library("shuttle_c")`` — the platform's own search.
+    3. the platform's own search: ``ctypes.util.find_library("shuttle_c")``,
+       then the directories in ``LD_LIBRARY_PATH`` (``DYLD_LIBRARY_PATH`` on
+       macOS).
 
     Returns the string handed to ``dlopen``. Raises ``LibraryNotFoundError``
     if all three come up empty.
@@ -138,9 +152,19 @@ def resolve_library_path(path=None):
     found = ctypes.util.find_library("shuttle_c")
     if found:
         return found
+    # On Linux find_library honors LD_LIBRARY_PATH only by running `ld`, which
+    # a slim image does not have. Look there ourselves.
+    for directory in os.environ.get(_SEARCH_VAR, "").split(os.pathsep):
+        for name in _FILE_NAMES:
+            candidate = os.path.join(directory, name)
+            if directory and os.path.exists(candidate):
+                return candidate
     raise LibraryNotFoundError(
-        "libshuttle_c not found: pass an explicit path, set SHUTTLE_C_LIB, "
-        "or install the library where the dynamic loader can find it"
+        "libshuttle_c not found: pass library=\"/path/to/{0}\", set "
+        "SHUTTLE_C_LIB=/path/to/{0}, or install the library where the dynamic "
+        "loader can find it. To build it, run `cmake -B build -S . && cmake "
+        "--build build --target shuttle_c` in the Shuttle repository"
+        .format(_FILE_NAMES[-1])
     )
 
 
@@ -153,22 +177,29 @@ class Library:
 
     __slots__ = ("ffi", "lib", "path")
 
-    def __init__(self, path=None):
+    def __init__(self, path: Union[str, os.PathLike[str], None] = None) -> None:
         self.path = resolve_library_path(path)
-        self.ffi = cffi.FFI()
+        self.ffi: Any = cffi.FFI()
         self.ffi.cdef(CDEF)
         try:
-            self.lib = self.ffi.dlopen(self.path)
+            self.lib: Any = self.ffi.dlopen(self.path)
         except OSError as exc:
             raise LibraryNotFoundError(
                 "could not dlopen {!r}: {}".format(self.path, exc)
             ) from exc
+        try:
+            self.lib.shuttle_create
+        except AttributeError as exc:
+            raise LibraryNotFoundError(
+                "{!r} loaded, but it is not libshuttle_c: {}".format(
+                    self.path, exc)
+            ) from exc
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "<shuttle_ipc.Library {!r}>".format(self.path)
 
 
-def load_library(path=None):
+def load_library(path: Union[str, os.PathLike[str], None] = None) -> Library:
     """Return a ``Library``, caching the default (no explicit path) one.
 
     An explicit ``path`` always produces a fresh ``Library`` — two different

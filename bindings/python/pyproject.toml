@@ -1,14 +1,16 @@
 [build-system]
-requires = ["hatchling>=1.18"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "shuttle-ipc"
 version = "1.4.0"
-description = "Python bindings for Shuttle, a zero-copy shared-memory SPSC IPC library (C ABI v1.4)"
+description = "Python bindings for Shuttle, a zero-copy shared-memory SPSC IPC library"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { file = "../../LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Allan Nguyen" }]
 keywords = ["ipc", "shared-memory", "zero-copy", "spsc", "cffi"]
 dependencies = ["cffi>=1.15"]
 
@@ -17,17 +19,33 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS :: MacOS X",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Libraries",
   "Topic :: System :: Networking",
+  "Typing :: Typed",
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7"]
+test = ["pytest>=7", "numpy"]
+
+[project.urls]
+Homepage = "https://github.com/allandng/shuttle"
+Documentation = "https://github.com/allandng/shuttle/blob/main/docs/API.md"
+Changelog = "https://github.com/allandng/shuttle/blob/main/CHANGELOG.md"
+Issues = "https://github.com/allandng/shuttle/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["shuttle_ipc"]
 
 [tool.hatch.build.targets.sdist]
-include = ["shuttle_ipc", "tests", "README.md", "pyproject.toml"]
+include = ["/shuttle_ipc", "/tests", "/README.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

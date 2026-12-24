@@ -1,118 +1,116 @@
 # Rust bindings
 
-Two crates in one workspace, both over the frozen C ABI
-(`include/shuttle/shuttle_c.h`, v1.4). No C++ header is involved, and neither
-crate is published — they are built from this repo by path.
+Two crates for [Shuttle](../../README.md), a shared-memory message channel
+between one producer process and one consumer process. The consumer can read a
+message where it lies in shared memory, without copying it.
 
-| Crate | What it is |
-|---|---|
-| [`shuttle-sys`](shuttle-sys) | Raw `extern "C"` declarations: the eleven frozen v1 functions plus every additive symbol through v1.4 — `shuttle_create_ex` (v1.1), `shuttle_get_stats` (v1.2), the file-backed trio and `shuttle_peek_next` (v1.4) — the error codes, and the two flag words. |
-| [`shuttle`](shuttle) | The safe wrapper: `Channel` → `Producer` / `Consumer`, copy and zero-copy paths, errors as an enum, `Drop` closing the handle. |
+- [`shuttle`](shuttle): the safe API. Use this one.
+- [`shuttle-sys`](shuttle-sys): the raw C declarations.
 
-The reference bindings under `tests/ffi/rust/` remain the ABI conformance
-tests. These crates are the distributable layer over the same surface.
+They need Rust 1.64 or newer and have no other dependencies. They are not
+published on crates.io; use them from a clone of this repository.
 
-## No bindgen
+## Install
 
-`shuttle-sys` hand-writes its declarations. bindgen would pull libclang into
-every build of a crate whose entire job is eleven signatures that cannot change
-without an ABI break — the same call the reference bindings made. The cost is
-that a drift between `shuttle-sys/src/lib.rs` and the header would not be
-caught by the compiler; it is caught by the repo's byte-exact FFI integration
-tests instead.
-
-## Building
-
-The C library is built by CMake, not by cargo. Point `SHUTTLE_LIB_DIR` at the
-directory holding `libshuttle_c.so` (or `.dylib`):
+Build the C library first:
 
 ```sh
-cmake -B build -S . && cmake --build build --target shuttle_c
-SHUTTLE_LIB_DIR=$PWD/build cargo test --manifest-path bindings/rust/Cargo.toml
+cmake -B build -S .
+cmake --build build --target shuttle_c
 ```
 
-`shuttle-sys`'s build script emits `rustc-link-search` for that directory and
-links `shuttle_c` as a dylib. It also republishes the directory as
-`DEP_SHUTTLE_C_LIB_DIR` (the package declares `links = "shuttle_c"`), which the
-`shuttle` build script turns into an rpath on the **test** binaries only — so
-`cargo test` finds the library at run time without `LD_LIBRARY_PATH`. Set
-`LD_LIBRARY_PATH` anyway if you run the test binaries directly, or drop
-`SHUTTLE_LIB_DIR` entirely once the library is installed somewhere the
-platform's own search covers.
+Then add the crate to your `Cargo.toml`:
 
-## Usage
+```toml
+[dependencies]
+shuttle = { path = "/path/to/shuttle-repo/bindings/rust/shuttle" }
+```
+
+Building needs `SHUTTLE_LIB_DIR`, and running needs `LD_LIBRARY_PATH`
+(`DYLD_LIBRARY_PATH` on macOS). Both are the absolute path of the directory that
+holds the C library:
+
+```sh
+export SHUTTLE_LIB_DIR=/path/to/shuttle-repo/build
+export LD_LIBRARY_PATH=$SHUTTLE_LIB_DIR
+cargo run
+```
+
+You need neither if the library is installed where the system finds it.
+
+## Example
 
 ```rust
 use shuttle::Channel;
 
-let mut producer = Channel::create("/demo", 1 << 20, 1 << 16)?.into_producer();
-producer.write(b"hello")?;
+fn main() -> shuttle::Result<()> {
+    let mut producer = Channel::create("/demo", 1 << 20, 1 << 16)?.into_producer();
+    let mut consumer = Channel::open("/demo")?.into_consumer(); // normally in another process
 
-let mut consumer = Channel::open("/demo")?.into_consumer();
-{
-    let msg = consumer.acquire_read()?;      // zero-copy borrow
-    assert_eq!(msg.as_slice(), b"hello");    // read in place
-}                                            // release on drop
+    producer.write(b"hello")?;
+    println!("{:?}", consumer.read_owned()?); // copied into a Vec
 
-Channel::unlink("/demo")?;
+    producer.write(b"no copy")?;
+    let msg = consumer.acquire_read()?;       // borrowed from shared memory
+    println!("{} bytes, first is {}", msg.len(), msg.as_slice()[0]);
+    drop(msg);                                // gives the memory back
+
+    Channel::unlink("/demo")                  // removes the name
+}
 ```
 
-A `Channel` has no role yet. `into_producer` / `into_consumer` consume it and
-hand back the half you asked for, which makes the ABI's lazy role binding
-explicit and irreversible — a handle can then only be used one way, which is
-what the SPSC contract wants anyway.
+The arguments of `create` are the name, the capacity in bytes and the largest
+message in bytes. The capacity must be at least the largest message plus 8.
+Allow room for several messages, or the producer will wait for the consumer
+after each one.
 
-Blocking is the default: the C layer spins briefly, then parks. The `try_*`
-methods set `SHUTTLE_NONBLOCK` and return `Error::WouldBlock` instead. There is
-no timeout variant, because the ABI has no deadline and emulating one would
-mean polling — which is exactly what the parking design exists to avoid.
+## Zero-copy
 
-## The borrow contract
+**Reading.** `acquire_read` returns a `Borrowed` message, and dropping it
+releases the memory. Keeping a slice past that point, or acquiring a second
+message before it, does not compile. To see whether another message is waiting,
+call `msg.peek_next()`.
 
-This is the reason the wrapper exists. `Consumer::acquire_read` borrows the
-consumer mutably and returns `Borrowed<'_>`; the slice from `as_slice()` is
-tied to that value's lifetime, and its `Drop` performs `shuttle_release_read`.
-Two things are therefore compile errors, not runtime faults:
+**Writing.** `acquire_write` reserves a span to fill in place:
 
 ```rust
-let stale;
-{
-    let msg = consumer.acquire_read()?;
-    stale = msg.as_slice();
-}                                // release runs here
-println!("{}", stale[0]);        // E0597: `msg` does not live long enough
+let mut span = producer.acquire_write(4096)?;
+span.as_mut_slice()[..5].copy_from_slice(b"hello");
+span.commit(5)?;                              // sends the first 5 bytes
 ```
 
-```rust
-let first = consumer.acquire_read()?;
-let second = consumer.acquire_read()?;   // E0499: `consumer` already borrowed
+A reservation cannot be cancelled. If you drop one without committing it,
+nothing is sent, and further writes return `Error::InvalidArgs` until you call
+`producer.commit_write(0)`, which sends an empty message.
+
+## Waiting
+
+Calls wait by default. The `try_` variants return `Error::WouldBlock` instead,
+and `write_or_drop` discards the message if there is no room.
+
+A silent peer is taken for dead: a waiting call returns `Error::PeerDead` after
+about 5 seconds without a sign of life from the other side. A process that is
+alive but has nothing to send should call `keepalive()` every second or so.
+
+## What the compiler does not check
+
+- **One producer and one consumer per channel.** Opening the same name twice and
+  taking the same role on both handles compiles, and corrupts the channel.
+- **Threads.** `Producer` and `Consumer` are not `Send`, because the C API makes
+  no promise about threads. Open each one on the thread that uses it.
+
+## More
+
+- `cargo doc --open -p shuttle` for the full Rust API, including file-backed
+  channels, statistics and page-aligned payloads.
+- [docs/API.md](../../docs/API.md) for the underlying C API and the meaning of
+  each error code.
+
+`shuttle-sys` is written by hand rather than generated with bindgen, which would
+need libclang. `shuttle-sys/tests/header.rs` checks it against the C header.
+
+## Tests
+
+```sh
+SHUTTLE_LIB_DIR=$PWD/build cargo test --manifest-path bindings/rust/Cargo.toml
 ```
-
-Both are `compile_fail` doc-tests on `Borrowed`, so `cargo test` fails if either
-ever starts compiling — and the `rust-bindings` CI job runs exactly that, so the
-guarantee is enforced on every change rather than only when someone remembers to
-run cargo. The `,E0597` / `,E0499` suffixes on those doctests are documentation
-and not a check: stable rustdoc verifies only that the snippet fails to compile,
-not which error it fails with. `Reservation<'_>` has the same shape on the
-producer side.
-
-One asymmetry, deliberate: `Reservation` does **not** implement `Drop`. The C
-ABI has no cancel — a reservation ends only at `shuttle_commit_write` — so this
-crate does not invent one. Dropping a reservation without committing publishes
-nothing and leaves it outstanding; the next `acquire_write` on that producer
-returns `Error::InvalidArgs`. Commit zero bytes to release a span you decided
-not to use.
-
-## Threading
-
-`Producer` and `Consumer` hold a raw handle and are deliberately **not** `Send`
-or `Sync`. The C header documents no thread affinity either way, so the wrapper
-does not assert one. Keep a handle on the thread that made it, or add the
-`unsafe impl Send` yourself if your own build guarantees it.
-
-## Errors
-
-`Error` is `#[non_exhaustive]` — the ABI is additive, so match with a `_` arm.
-Every variant maps to exactly one code (`Error::code()` gives it back), and a
-code this crate does not name becomes `Error::Unknown(i32)` rather than a panic
-or a silent success. See docs/API.md for the full table.
