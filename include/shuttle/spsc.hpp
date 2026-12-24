@@ -123,13 +123,12 @@
 // simultaneously — that is the A4 hole this fence pair closes.
 //
 // Belt-and-braces, per A3: even a lost wake cannot strand anyone, because
-// EVERY park is pthread_cond_timedwait with a bounded interval and the
-// predicate is re-checked on each timeout. (Phase 5 adds the heartbeat
-// staleness verdict at those timeouts; Phase 5b adds robust recovery.)
+// EVERY park has a bounded interval and the predicate and the peer's
+// heartbeat are re-checked on each timeout.
 //
-// The mutex guards nothing but the park/wake handshake itself; when the
-// peer is not parked the publishing side pays one fence + one relaxed
-// load — it never touches the mutex (§2.3).
+// Parking takes no lock, so there is nothing a killed peer can leave held.
+// When the peer is not parked the publishing side pays one fence + one
+// relaxed load and makes no system call (§2.3).
 // ========================================================================
 
 #include <atomic>
@@ -170,17 +169,30 @@ constexpr uint64_t kDefaultStaleNs = 5ull * 1000000000ull;  // 5 s
 
 namespace detail {
 // Tracks whether a peer's heartbeat is advancing; process-local.
+//
+// It adds up silence it OBSERVED while blocked, not wall time since the last
+// change. Samples come at least every kParkTimeoutNs, so a longer gap means
+// nobody was looking: the application was between calls, or this process was
+// stopped, or the machine was suspended, and the peer may have been too. Such a
+// gap counts for two park intervals at most.
 struct StaleTracker {
     uint64_t last_hb = 0;
-    uint64_t last_change_ns = 0;
+    uint64_t last_sample_ns = 0;  // 0 = no sample yet
+    uint64_t silent_ns = 0;
     bool stale(uint64_t hb_now, uint64_t threshold_ns) {
         const uint64_t now = monotonic_ns();
-        if (last_change_ns == 0 || hb_now != last_hb) {
+        if (last_sample_ns == 0 || hb_now != last_hb) {
             last_hb = hb_now;
-            last_change_ns = now;
+            last_sample_ns = now;
+            silent_ns = 0;
             return false;
         }
-        return now - last_change_ns > threshold_ns;
+        const uint64_t gap = now - last_sample_ns;
+        last_sample_ns = now;
+        silent_ns += gap < 2 * kParkTimeoutNs ? gap : 2 * kParkTimeoutNs;
+        // Sticky on purpose: until the heartbeat moves, a retry fails at once
+        // instead of costing another threshold (docs/API.md, Liveness).
+        return silent_ns > threshold_ns;
     }
 };
 }  // namespace detail
@@ -348,8 +360,8 @@ class Producer {
         }
         ++lock_count_;
         // Sleep until the consumer publishes ANY progress on read (the
-        // lost-wakeup guard lives inside the seam: cursor recheck under the
-        // robust lock on Linux; value-atomic kernel wait on macOS).
+        // lost-wakeup guard lives inside the seam: the kernel compares the
+        // cursor with r_seen atomically with going to sleep).
         park_wait_cursor(&h_->read, r_seen, &h_->park.lock, &h_->park.not_full,
                          detail::kParkTimeoutNs);
         h_->producer_waiting.store(0, std::memory_order_relaxed);
@@ -585,6 +597,10 @@ class Consumer {
             if (prc != kOk) return prc;
         }
     }
+
+    // Forget the active borrow without consuming the message, which stays at
+    // the head of the queue. Process-local: no cursor moves.
+    void abandon() { borrowed_ = borrowed_len_ = 0; }
 
     // C1: publish that the borrowed message's bytes are free to reuse.
     void release() {

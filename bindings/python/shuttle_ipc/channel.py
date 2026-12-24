@@ -446,9 +446,10 @@ class Channel:
         Sparse-traffic peers must call this, or the other side eventually
         declares them dead and a blocking wait aborts with ``PeerDead``.
 
-        A handle has a side only once it has been used: before its first read
-        or write, this call does nothing. A consumer can take its side without
-        consuming anything by calling ``peek_next``.
+        A handle has a side only once it has been used. Before its first read
+        or write, this call bumps both sides, which can hide a dead peer. A
+        consumer can take its side without consuming anything by calling
+        ``peek_next``.
         """
         self._lib.shuttle_keepalive(self._require_handle())
 

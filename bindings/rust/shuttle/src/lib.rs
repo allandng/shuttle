@@ -317,9 +317,7 @@ impl Channel {
     /// `capacity` is bounded by the filesystem rather than by RAM (or by
     /// `/dev/shm`) and the OS page cache decides which pages stay resident.
     /// Nothing else about the channel changes: same framing, same header, same
-    /// crash story — on Linux a peer that dies holding the park mutex still
-    /// hands the survivor `EOWNERDEAD`, which the library recovers from, and the
-    /// heartbeat still bounds every blocking wait.
+    /// crash story — the heartbeat still bounds every blocking wait.
     ///
     /// `path` must be **absolute**. A relative or empty path is
     /// [`Error::InvalidArgs`], because a channel's identity must not depend on
@@ -428,9 +426,9 @@ impl Channel {
     /// [One producer, one consumer](crate#one-producer-one-consumer).
     pub fn into_producer(self) -> Producer {
         let me = ManuallyDrop::new(self);
-        // The C layer binds a role on first use, and until then keepalive is a
-        // no-op — so a producer that only announced itself was still declared
-        // dead. Use it now: a span no channel can hold is refused before
+        // The C layer binds a role on first use, and until then keepalive
+        // vouches for the consumer side too, which would hide a dead peer. Take
+        // the role now: a span no channel can hold is refused before
         // anything is touched, but the role sticks.
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: the handle is live and ptr is a valid out-param.
@@ -452,8 +450,9 @@ impl Channel {
         Consumer { ch: me.ch }
     }
 
-    /// Does nothing: a channel without a role has no heartbeat to bump. Use
-    /// [`Producer::keepalive`] or [`Consumer::keepalive`].
+    /// Bump both sides' heartbeats, because this handle has no role yet. That
+    /// can hide a dead peer, so prefer [`Producer::keepalive`] or
+    /// [`Consumer::keepalive`].
     pub fn keepalive(&self) {
         // SAFETY: self.ch is a live handle for as long as `self` exists.
         unsafe { sys::shuttle_keepalive(self.ch) };

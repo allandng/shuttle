@@ -6,6 +6,9 @@
 // per channel; double-role misuse is the application's contract breach).
 #include "shuttle/shuttle_c.h"
 
+#include <atomic>
+#include <climits>
+#include <memory>
 #include <new>
 
 #include "shuttle/shuttle.hpp"
@@ -73,8 +76,11 @@ static_assert(offsetof(shuttle_stats, bytes_read) ==
 
 struct shuttle_channel {
     shuttle::Channel* ch = nullptr;
-    shuttle::Producer* prod = nullptr;
-    shuttle::Consumer* cons = nullptr;
+    // Written once, by the thread that owns the role. Atomic because
+    // shuttle_keepalive may read them from a timer thread at any time,
+    // including while that first operation is running.
+    std::atomic<shuttle::Producer*> prod{nullptr};
+    std::atomic<shuttle::Consumer*> cons{nullptr};
     // Active consumer borrow (shared by shuttle_read and the acquire path).
     const unsigned char* borrow_ptr = nullptr;
     uint64_t borrow_len = 0;
@@ -88,13 +94,21 @@ void set_err(int* err, int code) {
 }
 
 shuttle::Producer* producer(shuttle_channel* h) {
-    if (h->prod == nullptr) h->prod = new shuttle::Producer(h->ch);
-    return h->prod;
+    shuttle::Producer* p = h->prod.load(std::memory_order_relaxed);
+    if (p == nullptr) {
+        p = new shuttle::Producer(h->ch);
+        h->prod.store(p, std::memory_order_release);
+    }
+    return p;
 }
 
 shuttle::Consumer* consumer(shuttle_channel* h) {
-    if (h->cons == nullptr) h->cons = new shuttle::Consumer(h->ch);
-    return h->cons;
+    shuttle::Consumer* c = h->cons.load(std::memory_order_relaxed);
+    if (c == nullptr) {
+        c = new shuttle::Consumer(h->ch);
+        h->cons.store(c, std::memory_order_release);
+    }
+    return c;
 }
 
 // Ensure a message is borrowed; reuses an existing active borrow.
@@ -120,13 +134,13 @@ shuttle_channel* shuttle_create_ex(const char* name, size_t capacity_bytes,
                                    size_t max_payload_bytes,
                                    uint32_t create_flags, int* err) {
     try {
+        // The handle first: if it cannot be allocated, no segment exists yet.
+        auto h = std::make_unique<shuttle_channel>();
         int e = 0;
-        shuttle::Channel* ch = shuttle::create(name, capacity_bytes,
-                                               max_payload_bytes, &e,
-                                               create_flags);
+        h->ch = shuttle::create(name, capacity_bytes, max_payload_bytes, &e,
+                                create_flags);
         set_err(err, e);
-        if (ch == nullptr) return nullptr;
-        return new shuttle_channel{ch, nullptr, nullptr, nullptr, 0, false};
+        return h->ch != nullptr ? h.release() : nullptr;
     } catch (...) {
         set_err(err, SHUTTLE_ERR_SYS);
         return nullptr;
@@ -142,11 +156,11 @@ shuttle_channel* shuttle_create(const char* name, size_t capacity_bytes,
 
 shuttle_channel* shuttle_open(const char* name, int* err) {
     try {
+        auto h = std::make_unique<shuttle_channel>();
         int e = 0;
-        shuttle::Channel* ch = shuttle::open(name, &e);
+        h->ch = shuttle::open(name, &e);
         set_err(err, e);
-        if (ch == nullptr) return nullptr;
-        return new shuttle_channel{ch, nullptr, nullptr, nullptr, 0, false};
+        return h->ch != nullptr ? h.release() : nullptr;
     } catch (...) {
         set_err(err, SHUTTLE_ERR_SYS);
         return nullptr;
@@ -163,12 +177,13 @@ shuttle_channel* shuttle_create_file(const char* path, size_t capacity_bytes,
                                      size_t max_payload_bytes,
                                      uint32_t create_flags, int* err) {
     try {
+        // The handle first: if it cannot be allocated, no segment exists yet.
+        auto h = std::make_unique<shuttle_channel>();
         int e = 0;
-        shuttle::Channel* ch = shuttle::create_file(
-            path, capacity_bytes, max_payload_bytes, &e, create_flags);
+        h->ch = shuttle::create_file(path, capacity_bytes, max_payload_bytes, &e,
+                                     create_flags);
         set_err(err, e);
-        if (ch == nullptr) return nullptr;
-        return new shuttle_channel{ch, nullptr, nullptr, nullptr, 0, false};
+        return h->ch != nullptr ? h.release() : nullptr;
     } catch (...) {
         set_err(err, SHUTTLE_ERR_SYS);
         return nullptr;
@@ -177,11 +192,11 @@ shuttle_channel* shuttle_create_file(const char* path, size_t capacity_bytes,
 
 shuttle_channel* shuttle_open_file(const char* path, int* err) {
     try {
+        auto h = std::make_unique<shuttle_channel>();
         int e = 0;
-        shuttle::Channel* ch = shuttle::open_file(path, &e);
+        h->ch = shuttle::open_file(path, &e);
         set_err(err, e);
-        if (ch == nullptr) return nullptr;
-        return new shuttle_channel{ch, nullptr, nullptr, nullptr, 0, false};
+        return h->ch != nullptr ? h.release() : nullptr;
     } catch (...) {
         set_err(err, SHUTTLE_ERR_SYS);
         return nullptr;
@@ -199,8 +214,8 @@ int shuttle_unlink_file(const char* path) {
 void shuttle_close(shuttle_channel* ch) {
     if (ch == nullptr) return;
     try {
-        delete ch->prod;
-        delete ch->cons;
+        delete ch->prod.load(std::memory_order_acquire);
+        delete ch->cons.load(std::memory_order_acquire);
         shuttle::close(ch->ch);
         delete ch;
     } catch (...) {
@@ -253,13 +268,28 @@ long shuttle_read(shuttle_channel* ch, void* out, size_t cap, int flags) {
     // ignore, so a caller who mixed up the flags learns immediately.
     if ((flags & SHUTTLE_DROP_NEWEST) != 0) return SHUTTLE_ERR_INVALID_ARGS;
     try {
+        const bool held = ch->borrow_active;  // the caller's own acquire_read
         const int rc = ensure_borrow(ch, flags);
         if (rc != SHUTTLE_OK) return rc;
-        if (ch->borrow_len > cap) return SHUTTLE_ERR_MSG_TOO_LARGE;
+        // The second test only bites where long is 32 bits (Windows): a length
+        // the return type cannot carry would come back negative.
+        if (ch->borrow_len > cap ||
+            ch->borrow_len > static_cast<uint64_t>(LONG_MAX)) {
+            // A borrow this call took is not one the caller knows about, so
+            // undo it: peek must still report this message, and a stray
+            // release must not drop it.
+            if (!held) {
+                consumer(ch)->abandon();
+                ch->borrow_active = false;
+                ch->borrow_ptr = nullptr;
+                ch->borrow_len = 0;
+            }
+            return SHUTTLE_ERR_MSG_TOO_LARGE;
+        }
         if (ch->borrow_len != 0)
             std::memcpy(out, ch->borrow_ptr, ch->borrow_len);
         const long n = static_cast<long>(ch->borrow_len);
-        ch->cons->release();
+        consumer(ch)->release();
         ch->borrow_active = false;
         return n;
     } catch (...) {
@@ -288,7 +318,7 @@ int shuttle_acquire_write(shuttle_channel* ch, void** ptr, size_t len,
 int shuttle_commit_write(shuttle_channel* ch, size_t actual_len) {
     if (ch == nullptr || ch->prod == nullptr) return SHUTTLE_ERR_INVALID_ARGS;
     try {
-        return ch->prod->commit_write(actual_len);
+        return producer(ch)->commit_write(actual_len);
     } catch (...) {
         return SHUTTLE_ERR_SYS;
     }
@@ -342,7 +372,7 @@ int shuttle_release_read(shuttle_channel* ch) {
     if (ch == nullptr || !ch->borrow_active || ch->cons == nullptr)
         return SHUTTLE_ERR_INVALID_ARGS;
     try {
-        ch->cons->release();
+        consumer(ch)->release();
         ch->borrow_active = false;
         ch->borrow_ptr = nullptr;
         ch->borrow_len = 0;
@@ -372,11 +402,18 @@ int shuttle_get_stats(shuttle_channel* ch, shuttle_stats* out) {
 void shuttle_keepalive(shuttle_channel* ch) {
     if (ch == nullptr) return;
     try {
-        if (ch->prod != nullptr) ch->prod->keepalive();
-        if (ch->cons != nullptr) ch->cons->keepalive();
-        if (ch->prod == nullptr && ch->cons == nullptr) {
-            // Role not yet established; bump both (harmless: single-writer
-            // discipline applies per side once roles are taken).
+        shuttle::Producer* p = ch->prod.load(std::memory_order_acquire);
+        shuttle::Consumer* c = ch->cons.load(std::memory_order_acquire);
+        if (p != nullptr) p->keepalive();
+        if (c != nullptr) c->keepalive();
+        if (p == nullptr && c == nullptr) {
+            // No role yet, and the handle cannot say which it will take, so it
+            // vouches for both. An RMW because the other side may own one of
+            // these lines; only movement is ever interpreted, so an update lost
+            // to that owner's plain store costs nothing.
+            shuttle::ChannelHeader* h = ch->ch->hdr;
+            h->producer_heartbeat.fetch_add(1, std::memory_order_relaxed);
+            h->consumer_heartbeat.fetch_add(1, std::memory_order_relaxed);
         }
     } catch (...) {
     }

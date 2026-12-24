@@ -1,6 +1,7 @@
-// shuttle_inspect <shm-name>: dump a segment's header. Debugging aid for
-// Phases 1-5 (plan: "you will use it constantly"). Read-only; deliberately
-// does NOT validate — its job is to show whatever is there, valid or not.
+// shuttle_inspect <shm-name> | --file <path>: dump a segment's header. --file
+// reads a file-backed segment, or a huge-page one by its hugetlbfs path.
+// Debugging aid. Read-only; deliberately does NOT validate — its job is to show
+// whatever is there, valid or not.
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -8,17 +9,21 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 
 #include "shuttle/header.hpp"
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s </shm-name>\n", argv[0]);
+    const bool file = argc == 3 && std::strcmp(argv[1], "--file") == 0;
+    if (argc != 2 && !file) {
+        std::fprintf(stderr, "usage: %s </shm-name>\n       %s --file <path>\n",
+                     argv[0], argv[0]);
         return 2;
     }
-    int fd = shm_open(argv[1], O_RDONLY, 0);
+    const char* id = argv[argc - 1];
+    const int fd = file ? open(id, O_RDONLY) : shm_open(id, O_RDONLY, 0);
     if (fd < 0) {
-        std::perror("shm_open");
+        std::perror(id);
         return 1;
     }
     struct stat st;
@@ -48,7 +53,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto* h = static_cast<const shuttle::ChannelHeader*>(p);
-    std::printf("segment            %s (%lld bytes total)\n", argv[1],
+    std::printf("segment            %s (%lld bytes total)\n", id,
                 static_cast<long long>(st.st_size));
     std::printf("magic              0x%016" PRIx64 " (%s)\n", h->magic,
                 h->magic == shuttle::kMagic ? "ok" : "MISMATCH");
@@ -86,7 +91,7 @@ int main(int argc, char** argv) {
                     "\n",
                     h->stat_msgs_written.load(std::memory_order_relaxed),
                     h->stat_bytes_written.load(std::memory_order_relaxed));
-        std::printf("  msgs_dropped     %" PRIu64 " (reserved)\n",
+        std::printf("  msgs_dropped     %" PRIu64 "\n",
                     h->stat_msgs_dropped.load(std::memory_order_relaxed));
         std::printf("  msgs_read        %" PRIu64 "   bytes_read    %" PRIu64
                     "\n",

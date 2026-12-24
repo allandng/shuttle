@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <memory>
+#include <new>
 
 #include "shuttle/platform.hpp"  // seam: seg_*, sleep_us, monotonic_ns, ...
 
@@ -84,11 +86,14 @@ int file_err(int e) noexcept {
 // nothing is left behind.
 Channel* publish_segment(SegHandle seg, size_t map_len, const SegPlan& p,
                          int* err) {
-    void* base = seg_map(seg, map_len);
+    // Allocated before the segment is published: a failure afterwards would
+    // leave a live name behind with nobody holding it.
+    std::unique_ptr<Channel> ch(new (std::nothrow) Channel{});
+    void* base = ch != nullptr ? seg_map(seg, map_len) : nullptr;
     if (base == nullptr) {
         seg_close(seg);
         destroy_segment(p);
-        set_err(err, p.map_fail_code);
+        set_err(err, ch != nullptr ? p.map_fail_code : kErrSys);
         return nullptr;
     }
     // POSIX drops the handle now (kSegInvalid); Windows RETAINS it in the
@@ -128,7 +133,8 @@ Channel* publish_segment(SegHandle seg, size_t map_len, const SegPlan& p,
     h->init_state.store(kInitReady, std::memory_order_release);
 
     set_err(err, kOk);
-    return new Channel{base, map_len, h, seg_keep};
+    *ch = Channel{base, map_len, h, seg_keep};
+    return ch.release();
 }
 
 // The counterpart for the opening side: everything after the segment handle
@@ -158,7 +164,8 @@ Channel* attach_segment(SegHandle seg, int* err) {
         return nullptr;
     }
     const size_t map_len = static_cast<size_t>(seg_len);
-    void* base = seg_map(seg, map_len);
+    std::unique_ptr<Channel> ch(new (std::nothrow) Channel{});
+    void* base = ch != nullptr ? seg_map(seg, map_len) : nullptr;
     if (base == nullptr) {
         seg_close(seg);
         set_err(err, kErrSys);
@@ -194,6 +201,17 @@ Channel* attach_segment(SegHandle seg, int* err) {
         set_err(err, verdict);
         return nullptr;
     }
+    // The cursors are live, so they are not validate_header()'s business, but
+    // each one alone never exceeds the capacity. One that does would be used as
+    // an offset past the mapping by the first read or write.
+    if (h->write.load(std::memory_order_relaxed) > h->data_capacity ||
+        h->read.load(std::memory_order_relaxed) > h->data_capacity ||
+        h->watermark.load(std::memory_order_relaxed) > h->data_capacity) {
+        seg_unmap(base, map_len);
+        seg_close(seg_keep);
+        set_err(err, kErrCorrupt);
+        return nullptr;
+    }
 
     // The opener's mapping is independent of the creator's; if the creator
     // opted into THP, advise this mapping too (advisory, ignores unknown bits
@@ -213,7 +231,8 @@ Channel* attach_segment(SegHandle seg, int* err) {
         advise_huge_pages(base, map_len);
 
     set_err(err, kOk);
-    return new Channel{base, map_len, h, seg_keep};
+    *ch = Channel{base, map_len, h, seg_keep};
+    return ch.release();
 }
 
 }  // namespace

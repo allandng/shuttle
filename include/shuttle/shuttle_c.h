@@ -278,8 +278,7 @@ int shuttle_unlink(const char* name);
  * PLATFORM: POSIX only this pass. On Windows the argument checks above still
  * apply (a malformed path is still SHUTTLE_ERR_INVALID_ARGS), and any call that
  * gets past them returns SHUTTLE_ERR_SYS — the platform seam reports ENOTSUP —
- * having created nothing. A documented parity gap, like the absent
- * robust-mutex recovery there. */
+ * having created nothing. A documented parity gap. */
 shuttle_channel* shuttle_create_file(const char* path, size_t capacity_bytes,
                                      size_t max_payload_bytes,
                                      uint32_t create_flags, int* err);
