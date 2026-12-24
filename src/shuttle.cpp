@@ -1,6 +1,7 @@
 #include "shuttle/shuttle.hpp"
 
 #include <cerrno>
+#include <cstdint>
 
 #include "shuttle/platform.hpp"  // seam: seg_*, sleep_us, monotonic_ns, ...
 
@@ -15,6 +16,19 @@ void set_err(int* err, int code) noexcept {
 }
 
 constexpr uint64_t kInitWaitNs = 5ull * 1000000000ull;
+
+// Can data_offset + capacity (plus the backing's page rounding) be expressed as
+// an object size at all? Object sizes are signed 64-bit on every platform here
+// and mapping lengths are size_t. Without this the sum wraps, and a huge
+// capacity yields a tiny segment whose header claims the huge one. Subtraction
+// against a checked floor, as everywhere else (see validate_header).
+bool segment_len_ok(uint64_t data_offset, uint64_t capacity,
+                    SegBacking backing) noexcept {
+    constexpr uint64_t kSizeMax = static_cast<uint64_t>(SIZE_MAX);
+    constexpr uint64_t kOffMax = static_cast<uint64_t>(INT64_MAX);
+    const uint64_t limit = kSizeMax < kOffMax ? kSizeMax : kOffMax;
+    return capacity <= limit - data_offset - seg_huge_page_size(backing);
+}
 
 // Everything create() decided before the segment object existed, plus the one
 // thing the two namespaces disagree about (`file`: is `id` an shm name or an
@@ -271,6 +285,11 @@ Channel* create(const char* name, size_t capacity_bytes,
     // (deliberate; see header.hpp's kFlagAlignedSpans and docs/API.md).
     const uint64_t data_offset = data_offset_for(version, flags, page);
 
+    if (!segment_len_ok(data_offset, capacity_bytes, backing)) {
+        set_err(err, kErrInvalidArgs);
+        return nullptr;
+    }
+
     // hugetlbfs sizes objects in whole huge pages, so the mapping may cover
     // more than data_offset + capacity_bytes. data_capacity below still
     // records the caller's exact value; the extra bytes are slack the coverage
@@ -359,6 +378,10 @@ Channel* create_file(const char* path, size_t capacity_bytes,
     const uint32_t version =
         (flags & kFlagStats) != 0 ? kVersionStats : kVersion;
     const uint64_t data_offset = data_offset_for(version, flags, page);
+    if (!segment_len_ok(data_offset, capacity_bytes, SegBacking::kFile)) {
+        set_err(err, kErrInvalidArgs);
+        return nullptr;
+    }
     // No rounding: a file has no granularity of its own (seg_map_len is the
     // identity for kFile). The one-shot ftruncate below therefore sizes the
     // object to exactly what the geometry needs.

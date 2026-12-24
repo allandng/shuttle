@@ -180,7 +180,10 @@ struct OpenEntry {
 
 std::mutex g_cache_mu;
 std::map<HandleKey, OpenEntry> g_open_by_handle;  // handle -> mapped base
-std::map<void*, HandleKey> g_handle_by_base;      // base -> handle (for close)
+// Every pointer handed out and not yet closed -> its handle. Keyed by the exact
+// biased pointer, once per open, so close() never has to guess which allocation
+// a pointer belongs to.
+std::multimap<void*, HandleKey> g_handle_by_ptr;
 
 HandleKey key_of(const uint8_t* h) {
     HandleKey k;
@@ -253,45 +256,26 @@ int shuttle_cuda_open(const shuttle_cuda_desc* d, void** out_ptr,
             cudaIpcOpenMemHandle(&base, h, cudaIpcMemLazyEnablePeerAccess);
         if (e != cudaSuccess) return fail_cuda(e, cuda_err);
         g_open_by_handle[k] = OpenEntry{base, 1};
-        g_handle_by_base[base] = k;
     }
     // Bias by the descriptor's offset so the caller gets a pointer at the
     // shared sub-range, not the allocation base.
     *out_ptr = static_cast<void*>(static_cast<uint8_t*>(base) + d->offset);
+    g_handle_by_ptr.emplace(*out_ptr, k);
     return SHUTTLE_CUDA_OK;
 }
 
 int shuttle_cuda_close(void* out_ptr, int* cuda_err) {
     if (out_ptr == nullptr) return SHUTTLE_CUDA_ERR_INVALID_ARGS;
     std::lock_guard<std::mutex> lk(g_cache_mu);
-    // The caller may hand back the biased pointer; we cannot recover the offset
-    // from it directly, so search the base map for the entry whose [base, ...)
-    // this pointer fell within by matching on the recorded base of any handle.
-    // In practice a caller closes with the exact biased pointer it received, so
-    // we scan the small cache for the base b with b <= out_ptr and the same
-    // handle mapping. UNPROVEN heuristic; a production version would hand the
-    // caller an opaque handle rather than a biased raw pointer.
-    for (auto& kv : g_handle_by_base) {
-        void* base = kv.first;
-        auto oit = g_open_by_handle.find(kv.second);
-        if (oit == g_open_by_handle.end()) continue;
-        // Accept the biased pointer if it is at or after this base and this is
-        // the only plausible allocation (the cache is tiny). Exact-base match
-        // is the common path.
-        if (out_ptr == base ||
-            static_cast<uint8_t*>(out_ptr) >= static_cast<uint8_t*>(base)) {
-            if (oit->second.refs > 1) {
-                oit->second.refs -= 1;
-                return SHUTTLE_CUDA_OK;
-            }
-            const cudaError_t e = cudaIpcCloseMemHandle(base);
-            g_open_by_handle.erase(oit);
-            g_handle_by_base.erase(base);
-            if (e != cudaSuccess) return fail_cuda(e, cuda_err);
-            return SHUTTLE_CUDA_OK;
-        }
-    }
-    return SHUTTLE_CUDA_ERR_NOT_OPEN;
+    const auto pit = g_handle_by_ptr.find(out_ptr);
+    if (pit == g_handle_by_ptr.end()) return SHUTTLE_CUDA_ERR_NOT_OPEN;
+    const auto oit = g_open_by_handle.find(pit->second);
+    g_handle_by_ptr.erase(pit);
+    if (--oit->second.refs != 0) return SHUTTLE_CUDA_OK;
+    void* base = oit->second.base;
+    g_open_by_handle.erase(oit);
+    const cudaError_t e = cudaIpcCloseMemHandle(base);
+    return e == cudaSuccess ? SHUTTLE_CUDA_OK : fail_cuda(e, cuda_err);
 }
 
 }  // extern "C"

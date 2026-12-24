@@ -141,11 +141,10 @@ inline bool shm_name_ok(const char* name) noexcept {
 // named "shuttle_<name>" on a hugetlbfs mount, because that is the only way to
 // get guaranteed reserved huge pages for a *named, cross-process* mapping.
 // Openers do not know which one a channel used, so seg_open/seg_unlink probe:
-// shm first, then every hugetlbfs mount. If the same channel name somehow
-// exists in BOTH namespaces (two creators, different backings), shm wins on
-// open and on unlink — the hugetlb file is then only reachable by unlinking
-// twice. Nothing in the library creates that situation; it needs two creators
-// racing on one name, which is already a contract breach (create is O_EXCL).
+// shm first, then every hugetlbfs mount. If the same channel name exists in
+// BOTH namespaces (two creates with different backings: O_EXCL only excludes
+// within one), shm wins on open and on unlink — the hugetlb file is then only
+// reachable by unlinking twice.
 //
 // A THIRD NAMESPACE (kFile, v1.4) is deliberately NOT part of that probe: its
 // identifier is an absolute PATH the caller chose, not a name this library

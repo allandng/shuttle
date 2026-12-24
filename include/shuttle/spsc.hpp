@@ -1,9 +1,8 @@
 #pragma once
 
-// Phase 3: the lock-free SPSC data path over the shared segment, promoting
-// the Phase-2-proven BipBuffer protocol onto the header's atomic cursors.
-// Busy-poll on empty/full (parking arrives in Phase 4). No mutex anywhere
-// on this path.
+// The lock-free SPSC data path over the shared segment: the BipBuffer protocol
+// (bipbuffer.hpp) on the header's atomic cursors. A blocked call spins briefly
+// and then parks. The data path itself never takes a mutex.
 //
 // ===================== MEMORY-ORDERING CONTRACT ========================
 // (normative, per amendments A1/A2: FR-17 is satisfied by single-process

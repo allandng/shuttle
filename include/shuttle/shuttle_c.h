@@ -184,7 +184,7 @@ extern "C" {
  *     [8-byte length][pad to page][payload][pad to page]
  * so the payload sits one page into the frame and the frame stride is
  * page + round_up(len, page). The alignment unit is the SYSTEM page (4096 on
- * every supported target), including on a hugetlbfs-backed segment — rounding
+ * x86-64, 16384 on Apple silicon), including on a hugetlbfs-backed segment — rounding
  * small messages to 2 MB or 1 GB would be a different, much worse trade.
  *
  * COSTS, stated plainly:

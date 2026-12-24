@@ -25,6 +25,13 @@ release and bumps `kVersion`.
 - **`shuttle_open` could report `CORRUPT` for a healthy channel** when it raced
   `create` between creating the segment and sizing it. A zero-length segment is
   now waited on under the existing 5 s init deadline.
+- **An enormous capacity no longer creates a broken channel.** `shuttle_create`
+  and `shuttle_create_file` computed the segment size with an unchecked sum, so
+  a capacity near `SIZE_MAX` wrapped into a tiny segment and later crashed. It
+  is now `INVALID_ARGS`.
+- **CUDA module (experimental): `shuttle_cuda_close` could release the wrong
+  allocation** when several were open. It now tracks the exact pointers
+  `shuttle_cuda_open` returned.
 
 ## [1.4.0] - 2026-08-17
 

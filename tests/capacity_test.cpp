@@ -4,6 +4,7 @@
 // max_payload + 8 is the smallest legal segment.
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 
 #include "shuttle/shuttle.hpp"
@@ -48,6 +49,25 @@ int main() {
                         "cap = maxp");
     expect_create_fails(name, 1, kMaxP, shuttle::kErrCapacityTooSmall,
                         "cap = 1");
+
+    // Capacities whose segment size cannot be represented. Unchecked, the sum
+    // wraps into a tiny segment that claims an enormous data region.
+    expect_create_fails(name, SIZE_MAX, kMaxP, shuttle::kErrInvalidArgs,
+                        "cap = SIZE_MAX");
+    expect_create_fails(name, SIZE_MAX - shuttle::kDataOffsetV1 + 1, kMaxP,
+                        shuttle::kErrInvalidArgs, "cap wraps to 0");
+    {
+        char path[64];
+        std::snprintf(path, sizeof path, "/tmp/shcap.%d",
+                      static_cast<int>(getpid()));
+        int file_err = 0;
+        if (shuttle::create_file(path, SIZE_MAX, kMaxP, &file_err) != nullptr ||
+            file_err != shuttle::kErrInvalidArgs) {
+            std::fprintf(stderr, "FAIL: file cap = SIZE_MAX (err=%d)\n",
+                         file_err);
+            ++fails;
+        }
+    }
 
     // A failed create must leave no object behind: the name must still be
     // unknown to open().
